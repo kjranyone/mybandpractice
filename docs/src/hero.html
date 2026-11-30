@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!-- Source of docs/hero.webp (README banner). Re-render with docs/src/render.ps1 after re-shooting the captures. -->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1600px; height: 900px; overflow: hidden; }
+  body {
+    background: radial-gradient(1000px 600px at 20% 0%, #1a2546 0%, transparent 60%),
+      radial-gradient(900px 600px at 100% 100%, #2a1f4a 0%, transparent 60%), #0b1020;
+    font-family: "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif; position: relative; color: #e8ecf5;
+  }
+  .glow { position: absolute; inset: 0; background: radial-gradient(700px 400px at 55% 60%, rgba(47,211,224,.12), transparent 70%); }
+  img { position: absolute; display: block; filter: drop-shadow(0 30px 60px rgba(0,0,0,.6)); border-radius: 12px; }
+  .win  { left: 36px;  top: 60px;  width: 1110px; }
+  .mix  { left: 1262px; top: 56px;  height: 840px; }
+  .play { left: 1120px; top: 44px;  height: 840px; }
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<img class="win"  src="../windows-player.webp" alt="">
+<img class="mix"  src="../android-mixer.webp" alt="">
+<img class="play" src="../android-player.webp" alt="">
+</body>
+</html>

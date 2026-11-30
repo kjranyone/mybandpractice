@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!--
+  Source of docs/architecture.webp. Re-render with docs/src/render.ps1.
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1200px; height: 675px; overflow: hidden; }
+  body {
+    font-family: "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif;
+    color: #e8ecf5; background: radial-gradient(900px 500px at 15% -10%, #1a2546 0%, transparent 60%),
+      radial-gradient(800px 500px at 100% 110%, #2a1f4a 0%, transparent 60%), #0b1020;
+    padding: 28px 36px; position: relative;
+  }
+  h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: .02em; }
+  h1 span { background: linear-gradient(90deg, #2fd3e0, #7c5cff 60%, #ff8a3d); -webkit-background-clip: text; color: transparent; }
+  .sub { color: #a6acc1; font-size: 14px; margin: 4px 0 16px; }
+  .grid { display: grid; grid-template-columns: 262px 1fr 290px; gap: 16px; align-items: stretch; height: 448px; }
+  .card { background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.10); border-radius: 14px; padding: 13px 15px; }
+  .card h2 { margin: 0 0 6px; font-size: 14px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 8px; line-height: 1.3; }
+  .tag { font: 600 11px/1 "Cascadia Code", Consolas, monospace; color: #0b1020; background: #2fd3e0; padding: 3px 7px; border-radius: 999px; letter-spacing: .02em; white-space: nowrap; }
+  .tag.p { background: #7c5cff; color: #fff; } .tag.o { background: #ff8a3d; } .tag.g { background: #d5f578; }
+  ul { margin: 6px 0 0; padding-left: 16px; font-size: 12.5px; line-height: 1.5; color: #c9d0e0; }
+  li { margin: 3px 0; }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; color: #7fe3ec; }
+  .core { border-color: rgba(47,211,224,.45); box-shadow: 0 0 0 1px rgba(47,211,224,.15), 0 20px 60px -20px rgba(47,211,224,.35); }
+  .core h2 { font-size: 19px; }
+  .core ul { font-size: 13.5px; }
+  .core .big { font-size: 12px; color: #a6acc1; margin-top: 2px; }
+  .flow { display: flex; flex-direction: column; gap: 5px; }
+  .step { display: flex; align-items: center; gap: 8px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: 6px 9px; }
+  .step b { font-family: "Cascadia Code", Consolas, monospace; font-weight: 600; color: #fff; font-size: 11.5px; white-space: nowrap; }
+  .step small { color: #a6acc1; margin-left: auto; font-size: 11px; white-space: nowrap; }
+  .n { width: 18px; height: 18px; border-radius: 50%; background: #2fd3e0; color: #0b1020; font-weight: 800; font-size: 11px; display: grid; place-items: center; flex: none; }
+  .client { display: flex; flex-direction: column; gap: 12px; }
+  .client .card { padding: 11px 13px; }
+  .bottom { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+  .bottom .card { padding: 11px 15px; font-size: 12.5px; color: #c9d0e0; display: flex; gap: 12px; align-items: center; line-height: 1.45; }
+  .bottom b { color: #fff; white-space: nowrap; }
+  .tree { font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px; line-height: 1.5; color: #c9d0e0; margin-top: 10px; }
+  .tree i { color: #7fe3ec; font-style: normal; }
+  .tree em { color: #a6acc1; font-style: normal; font-family: "Noto Sans JP", sans-serif; font-size: 10.5px; }
+  .conn { position: absolute; top: 318px; width: 16px; height: 16px; color: #7c5cff; }
+  .conn.l { left: 298px; } .conn.r { left: 858px; }
+</style>
+</head>
+<body>
+<h1><span>アーキテクチャ</span></h1>
+<div class="sub">Rust で書いた共通コアを、Windows (GPUI) と Android (Kotlin + Jetpack Compose) がそのまま共有します。</div>
+<svg class="conn l" viewBox="0 0 16 16"><path d="M2 2 L13 8 L2 14 Z" fill="currentColor"/></svg>
+<svg class="conn r" viewBox="0 0 16 16"><path d="M2 2 L13 8 L2 14 Z" fill="currentColor"/></svg>
+
+<div class="grid">
+  <div class="card">
+    <h2><span class="tag p">bin/</span> ライブラリを作る (Python)</h2>
+    <div class="flow">
+      <div class="step"><span class="n">1</span><b>yt-to-mp3.py</b><small>取得</small></div>
+      <div class="step"><span class="n">2</span><b>fetch-lyrics.py</b><small>歌詞</small></div>
+      <div class="step"><span class="n">3</span><b>separate-stems.py</b><small>4 ステム</small></div>
+      <div class="step"><span class="n">4</span><b>analyze-chords.py</b><small>コード</small></div>
+      <div class="step"><span class="n">5</span><b>make-stem-chunks.py</b><small>チャンク</small></div>
+    </div>
+    <div class="tree">
+<i>songs/&lt;slug&gt;/</i><br>
+&nbsp;&nbsp;&lt;slug&gt;.ogg <em>本体 (波形用)</em><br>
+&nbsp;&nbsp;<i>stems/chunks/</i> <em>30 秒</em><br>
+&nbsp;&nbsp;&nbsp;&nbsp;<i>vocals/ drums/ bass/ other/</i><br>
+&nbsp;&nbsp;&nbsp;&nbsp;chunks.json<br>
+&nbsp;&nbsp;meta.json · lyrics.md<br>
+&nbsp;&nbsp;chords.json<br>
+&nbsp;&nbsp;practice.json <em>マーク (端末)</em>
+    </div>
+  </div>
+
+  <div class="card core">
+    <h2><span class="tag">core</span> mbp-core — 共通再生エンジン (Rust)</h2>
+    <div class="big">ホストが「次の PCM フレーム」を引くプル型。デコードはオーディオスレッドで行いません。</div>
+    <ul>
+      <li><b>30 秒チャンク</b>をオンデマンドでデコード (Ogg Opus / 48 kHz)、先読み 8 秒を専用スレッドで</li>
+      <li><b>4 ステムのミックス</b>: ゲインは 20 ms ランプ、最大 +6 dB。再生開始・シーク先で即座に目標値</li>
+      <li><b>速度 0.25–2×</b> はリニア補間の varispeed、<b>ピッチ ±12 半音</b> はグラニュラー (ドラムは無処理で遅延整合)</li>
+      <li>チャンク境界は 128 サンプルの Raised-cosine で滑らかにつなぐ</li>
+      <li>出力のビット列ダイジェストによる回帰テスト (cargo test)</li>
+    </ul>
+  </div>
+
+  <div class="client">
+    <div class="card">
+      <h2><span class="tag g">win</span> mbp-windows</h2>
+      <ul><li>GPUI クライアント。コアに直接リンク</li><li>cpal 出力 + コンプレッサー + リミッター</li><li>ミキサー / 歌詞 / コード表 / プレイリスト / Sync (送信)</li></ul>
+    </div>
+    <div class="card">
+      <h2><span class="tag g">cli</span> mbp-play</h2>
+      <ul><li>ターミナルプレイヤー。<code>--check</code> でチャンクとデコーダを検証</li></ul>
+    </div>
+    <div class="card">
+      <h2><span class="tag o">ffi</span> mbp-ffi → Android</h2>
+      <ul><li><code>libmbp_ffi.so</code>: UniFFI (制御) + 生 JNI (PCM・位置)</li><li>Kotlin + Compose。PlaybackService (MediaSession) でバックグラウンド再生</li></ul>
+    </div>
+  </div>
+</div>
+
+<div class="bottom">
+  <div class="card"><span class="tag">sync</span><span><b>同じ LAN で同期</b> — QR で SDP を交換 (LZ-string 圧縮)、WebRTC DataChannel で曲とセットリストを送り SHA-256 で検証。practice.json は送らない。</span></div>
+  <div class="card"><span class="tag o">usb</span><span><b>USB でデプロイ</b> — <code>deploy-android.ps1</code> が APK を入れ、チャンクとサイドカーを adb で転送 (全ファイルのステムは送らない)。</span></div>
+</div>
+</body>
+</html>
