@@ -140,8 +140,7 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio, CoreError> {
     })
 }
 
-/// Peak envelope of a main mix, normalized the same way as
-/// `web/src/utils/waveform.ts` (`clamp(p / peak, 0.04, 1)`).
+/// Peak envelope of a main mix, normalized as `clamp(p / peak, 0.04, 1)`.
 pub fn waveform_peaks(path: &Path, bars: usize) -> Result<Vec<f32>, CoreError> {
     let decoded = decode_audio_file(path)?;
     let frames = decoded.frames().max(1);

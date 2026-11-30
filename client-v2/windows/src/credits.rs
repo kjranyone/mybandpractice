@@ -42,7 +42,7 @@ pub const LIBRARIES: [Credit; 4] = [
 pub fn icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {
-        let bytes = include_bytes!("../../../web/public/brand-icon.png");
+        let bytes = include_bytes!("../resources/brand-icon.png");
         Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
     })
     .clone()

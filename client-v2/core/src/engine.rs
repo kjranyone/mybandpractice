@@ -11,7 +11,7 @@ use crate::pitch::{PitchShifter, SampleDelay, DRUM_ALIGN_SAMPLES};
 use crate::song::{ChunkPcm, Song};
 use crate::CoreError;
 
-/// +6 dB, same ceiling as `web/src/audio/gain.ts`.
+/// +6 dB.
 pub const MAX_GAIN: f32 = 1.995_262_3;
 pub const RAMP_SECONDS: f64 = 0.02;
 const PREFETCH_LEAD_SECONDS: f64 = 8.0;

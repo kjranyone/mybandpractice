@@ -8,8 +8,8 @@ Layout produced per song:
 Each chunk holds exactly CHUNK_SECONDS of audio (the last chunk may be
 shorter). Every stem is cut from the same raw PCM decode with identical
 sample ranges, so chunk i of all stems starts at exactly i * CHUNK_SECONDS
-in song time — the runtime sequencer (useAudioPlayer.ts) relies on this
-alignment for gapless scheduling.
+in song time — the playback core (client-v2/core) relies on this
+alignment for gapless playback.
 
 Codecs (--codec):
   flac   Lossless, zero encoder delay: decoded chunk length is exactly the

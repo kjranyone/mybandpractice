@@ -3,7 +3,7 @@ package com.donoy.mybandpractice.v2.sync
 /**
  * `lz-string` 1.4.5 `compressToEncodedURIComponent` /
  * `decompressFromEncodedURIComponent`. The QR handshake uses this alphabet
- * and bit packing, so the output has to match the web client byte for byte.
+ * and bit packing, so the output has to match the Windows client byte for byte.
  */
 private const val URI_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
 

@@ -5,7 +5,7 @@ import org.junit.Test
 
 class LzStringTest {
     @Test
-    fun matchesTheWebLibrary() {
+    fun matchesTheWindowsClient() {
         assertEquals("BYUwNmD2Q", compressToEncodedUriComponent("hello"))
         assertEquals("hello", decompressFromEncodedUriComponent("BYUwNmD2Q"))
         val json =

@@ -249,7 +249,7 @@ fun directoryBytes(dir: File): Long =
 
 fun newId(): String = UUID.randomUUID().toString()
 
-/** Main mix the waveform decodes. Same preference order as the web library. */
+/** Main mix the waveform decodes: `<slug>.<ext>` first, then any audio file in the folder. */
 fun mainMixFile(song: SongRecord): File? {
     val dir = song.dir
     val named = listOf("ogg", "opus", "flac", "mp3").map { File(dir, "${song.slug}.$it") }

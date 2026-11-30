@@ -1,4 +1,4 @@
-//! Granular pitch shifter, matching `web/src/audio/pitchWorklet.ts`.
+//! Granular pitch shifter.
 //!
 //! Two read taps sweep a delay line and crossfade with sin windows.
 //! `ratio == 1` writes the current sample with no delay.

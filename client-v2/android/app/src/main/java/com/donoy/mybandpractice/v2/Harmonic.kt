@@ -1,8 +1,8 @@
 package com.donoy.mybandpractice.v2
 
 /**
- * Harmonic-role coloring from `web/src/utils/chordStore.ts`
- * (`analyzeChordHarmonics` + `analyzeBarChordsWithContext`).
+ * Harmonic-role coloring of chord symbols and bars
+ * (secondary dominants, tritone substitutes, related ii chords).
  */
 
 private val H_SEMITONES = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")

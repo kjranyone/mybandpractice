@@ -22,8 +22,6 @@ node_modules/
 dist/
 build/
 .venv/
-# keep the web lockfile for reproducible CI installs
-!web/package-lock.json
 
 # Stem separation models & external tools (large binaries)
 tools/

@@ -4,7 +4,6 @@
 //! at `i * chunk_seconds` (the contract from `bin/make-stem-chunks.py`). Stem
 //! gains are already at their target on the first sample after play or seek.
 
-mod chunk_math;
 mod decode;
 mod engine;
 mod manifest;
@@ -12,7 +11,6 @@ mod pitch;
 mod smooth;
 mod song;
 
-pub use chunk_math::{effective_row_duration, locate_chunk, row_wall_duration, ChunkLocator};
 pub use decode::decode_audio_file;
 pub use decode::waveform_peaks;
 pub use decode::DecodedAudio;

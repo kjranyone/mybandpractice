@@ -3,7 +3,7 @@ package com.donoy.mybandpractice.v2.sync
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Offer or answer SDP rebuilt the same way as `web/src/utils/p2pProtocol.ts`. */
+/** Offer or answer SDP rebuilt the same way as the Windows client (its `sync.rs`). */
 data class DecodedSdp(val type: String, val sdp: String)
 
 private val CANDIDATE = Regex(
