@@ -713,7 +713,7 @@ private fun Lyrics(
     }
     LaunchedEffect(activeStanza) {
         val stanza = activeStanza ?: return@LaunchedEffect
-        if (listState.isScrollInProgress || SystemClock.uptimeMillis() - touchedAt < 3500) return@LaunchedEffect
+        if (listState.isScrollInProgress || SystemClock.uptimeMillis() - touchedAt < FOLLOW_HOLD_MS) return@LaunchedEffect
         val top = stanzaTops[stanza] ?: return@LaunchedEffect
         val offset = with(density) { (top + CardPadTop.toPx() - 12.dp.toPx()).roundToInt() }
         listState.animateScrollToItem(CARD_ITEM, offset.coerceAtLeast(0))

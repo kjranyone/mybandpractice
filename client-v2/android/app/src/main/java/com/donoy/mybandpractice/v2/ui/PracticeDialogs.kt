@@ -1,5 +1,6 @@
 package com.donoy.mybandpractice.v2.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -8,6 +9,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -440,6 +445,9 @@ private fun SliderRow(min: Float, max: Float, value: Float, onChange: (Float) ->
     )
 }
 
+/** The bars on one line of the chord sheet. */
+private const val SYSTEM_BARS = 4
+
 @Composable
 fun ChordSheetDialog(model: PracticeModel, onClose: () -> Unit) {
     val data = model.chords
@@ -453,21 +461,52 @@ fun ChordSheetDialog(model: PracticeModel, onClose: () -> Unit) {
         val analysis = androidx.compose.runtime.remember(data, model.pitch, displayKey) {
             analyzeBarChords(data.bars, displayKey, model.pitch)
         }
-        // Both follow the playhead without recomposing for each tick of it: only when the
+        // All follow the playhead without recomposing for each tick of it: only when the
         // highlighted bar, or the chord in it, changes.
-        val active by followAsState {
-            data.bars.firstOrNull { model.position >= it.start && model.position < it.end }
+        val activeIndex by followAsState {
+            data.bars.indexOfFirst { model.position >= it.start && model.position < it.end }
         }
+        val active = data.bars.getOrNull(activeIndex)
         val currentStart by followAsState {
             active?.chords?.firstOrNull { model.position >= it.start && model.position < it.end }?.start
+        }
+        // The line with the bar being played is the first one, with what comes next below it.
+        // A touch on the sheet is somebody reading elsewhere: the sheet stays where they
+        // scrolled to, and follows again when the playhead reaches another line.
+        val system = activeIndex.takeIf { it >= 0 }?.div(SYSTEM_BARS)
+        val listState = rememberLazyListState()
+        var touchedAt by remember { mutableLongStateOf(0L) }
+        // Per song: another song starts with its first line placed, not scrolled to.
+        var placed by remember(data) { mutableStateOf(false) }
+        LaunchedEffect(listState) {
+            listState.interactionSource.interactions.collect {
+                if (it is PressInteraction.Press || it is DragInteraction.Start) touchedAt = SystemClock.uptimeMillis()
+            }
+        }
+        LaunchedEffect(system) {
+            val target = system ?: return@LaunchedEffect
+            when {
+                // Where the sheet opens is not a scroll.
+                !placed -> {
+                    placed = true
+                    listState.scrollToItem(target)
+                }
+                SystemClock.uptimeMillis() - touchedAt < FOLLOW_HOLD_MS -> Unit
+                listState.isScrollInProgress -> Unit
+                else -> listState.animateScrollToItem(target)
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 8.dp)) {
             if (displayKey != null) Chip("Key $displayKey", true) {}
             if (data.bpm != null) Chip("BPM ${data.bpm.roundToInt()}", false) {}
             Chip("4/4 (${data.bars.size}小節)", false) {}
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
-            val systems = data.bars.chunked(4)
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            state = listState,
+            modifier = Modifier.weight(1f),
+        ) {
+            val systems = data.bars.chunked(SYSTEM_BARS)
             items(systems.size) { index ->
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     systems[index].forEach { bar ->
