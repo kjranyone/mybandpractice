@@ -10,7 +10,7 @@ use mbp_core::MAX_GAIN;
 use std::ops::Range;
 
 use crate::audio::WAVE_BARS;
-use crate::chords::{self, ChordChart};
+use crate::chords::{self, ChordChart, CHORD_BARS, CHORD_ROW};
 use crate::credits;
 use crate::library::LyricsBlock;
 use crate::player::{Command, Player};
@@ -1599,7 +1599,7 @@ impl Player {
     }
 
     fn practice_sheet(&self, wide: bool, cx: &Context<Self>) -> Div {
-        let show_chords = self.chords.is_some() && (self.show_chords || self.lyrics.is_empty());
+        let show_chords = self.chord_chart_shown();
         panel()
             .w_full()
             .min_w_0()
@@ -1687,13 +1687,14 @@ impl Player {
                         "chords-{}",
                         self.active.as_ref().map_or("", |song| song.slug.as_str())
                     )),
-                    chart.bars.len().div_ceil(2),
+                    chart.rows(),
                     cx.processor(|player, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| player.chord_row(index, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(self.chord_scroll.clone())
                 .h(px(320.)),
             )
     }
@@ -1701,13 +1702,13 @@ impl Player {
     fn chord_row(&self, row_index: usize, cx: &Context<Self>) -> Div {
         let ready = self.busy.is_none();
         let position = self.transport.position;
-        let start = row_index * 2;
+        let start = row_index * CHORD_BARS;
         let bars = self
             .chords
             .as_ref()
             .map(|chart| chart.bars.iter().skip(start).take(2));
         row()
-            .h(px(78.))
+            .h(px(CHORD_ROW))
             .pb_2()
             .gap_2()
             .children(bars.into_iter().flatten().enumerate().map(|(offset, bar)| {

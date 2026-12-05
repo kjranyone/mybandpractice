@@ -2,14 +2,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui::{AppContext, ClipboardItem, Context, ElementId, FocusHandle, PathPromptOptions, Window};
+use gpui::{
+    AppContext, ClipboardItem, Context, ElementId, FocusHandle, PathPromptOptions,
+    ScrollStrategy, UniformListScrollHandle, Window,
+};
 use mbp_core::{Engine, MAX_GAIN};
 use rand::seq::SliceRandom;
 
 use crate::audio::{Output, Playback, Waveform, WAVE_BARS};
-use crate::chords::ChordChart;
+use crate::chords::{ChordChart, ChordFollow, CHORD_ROW};
 use crate::library::{self, LoadedSong, LyricsBlock, Setlist, SongEntry};
 use crate::sync;
 use crate::waveform;
@@ -67,6 +70,9 @@ pub struct Player {
     pub selection: Option<Selection>,
     pub lyrics: Vec<LyricsBlock>,
     pub chords: Option<ChordChart>,
+    /// The chord chart's scroll, to put the row of the bar being played first.
+    pub(crate) chord_scroll: UniformListScrollHandle,
+    chord_follow: ChordFollow,
     pub show_chords: bool,
     pub song_sheet_open: bool,
     pub tracks: Vec<Track>,
@@ -163,6 +169,8 @@ impl Player {
             selection: None,
             lyrics: Vec::new(),
             chords: None,
+            chord_scroll: UniformListScrollHandle::new(),
+            chord_follow: ChordFollow::default(),
             show_chords: false,
             song_sheet_open: false,
             tracks: Vec::new(),
@@ -216,6 +224,7 @@ impl Player {
                 .update(cx, |player, cx| {
                     let ended = player.transport.ended;
                     let changed = player.refresh();
+                    player.follow_chords();
                     if !ended
                         && player.transport.ended
                         && player.playlist.is_some()
@@ -276,6 +285,48 @@ impl Player {
             }
         }
         changed | self.sync_panel.as_mut().is_some_and(sync::Panel::refresh)
+    }
+
+    /// Whether the chord chart is on screen, in the practice sheet.
+    pub fn chord_chart_shown(&self) -> bool {
+        self.chords.is_some() && (self.show_chords || self.lyrics.is_empty())
+    }
+
+    /// Keeps the row with the bar being played first in the chord chart. Called with every
+    /// look at the engine, so that a scroll by hand is seen between two rows.
+    fn follow_chords(&mut self) {
+        if !self.chord_chart_shown() {
+            return;
+        }
+        let Some(chart) = self.chords.as_ref() else {
+            return;
+        };
+        let state = self.chord_scroll.0.borrow();
+        // The sizes of the chart are those of the last time it was drawn.
+        let Some(size) = state.last_item_size else {
+            return;
+        };
+        let offset = f32::from(state.base_handle.offset().y);
+        drop(state);
+        // Put first, a row is at the top of the chart, or as far down as the chart goes.
+        let most = f32::from(size.contents.height - size.item.height).max(0.0);
+        let row = self.chord_follow.row_to_front(
+            chart,
+            self.transport.position,
+            offset,
+            |row| -(CHORD_ROW * row as f32).min(most),
+            Instant::now(),
+        );
+        if let Some(row) = row {
+            self.chord_scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Top);
+        }
+    }
+
+    /// Shows the chart with the row of the bar being played first, wherever it was scrolled to.
+    fn place_chord_row(&mut self) {
+        self.chord_follow = ChordFollow::default();
+        self.follow_chords();
     }
 
     pub fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -365,11 +416,17 @@ impl Player {
                 }
             }
             Command::OpenAnswerImage => self.open_answer_image(cx),
-            Command::ShowChords(show) => self.show_chords = show,
+            Command::ShowChords(show) => {
+                self.show_chords = show;
+                if show {
+                    self.place_chord_row();
+                }
+            }
             Command::ToggleSongSheet => {
                 self.song_sheet_open = !self.song_sheet_open;
                 if self.song_sheet_open && self.chords.is_some() {
                     self.show_chords = true;
+                    self.place_chord_row();
                 }
             }
             _ if self.busy.is_some() => return,
@@ -794,6 +851,8 @@ impl Player {
         self.last_preloaded = None;
         let previous_lyrics = std::mem::replace(&mut self.lyrics, lyrics);
         let previous_chords = std::mem::replace(&mut self.chords, chords);
+        // Another chart: the row of the bar being played goes first once the playhead is known.
+        self.chord_follow = ChordFollow::default();
         self.dragged_gain = None;
         self.seek_preview = None;
         self.seek_hover = None;
