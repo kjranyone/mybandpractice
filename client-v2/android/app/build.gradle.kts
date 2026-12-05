@@ -21,7 +21,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Shrinking takes out what the app never reaches in its libraries (Compose,
+            // Material 3, CameraX, the Java side of WebRTC). The native libraries keep their
+            // size, and what the native side looks up by name is listed in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Personal builds go over USB to the band's tablets. The debug key lets this
             // build update a debug install in place, songs and markers included. Put a
             // private keystore here before handing the app to anyone else.
