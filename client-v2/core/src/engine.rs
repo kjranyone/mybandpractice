@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crate::pitch::{PitchShifter, SampleDelay, DRUM_ALIGN_SAMPLES};
 use crate::song::{ChunkPcm, Song};
@@ -91,6 +90,8 @@ struct Shared {
     song: Mutex<Option<Arc<Song>>>,
     transport: Mutex<Transport>,
     shutdown: std::sync::atomic::AtomicBool,
+    /// Chunks kept decoded behind the playhead. `u32::MAX` keeps every one.
+    rewind_window: std::sync::atomic::AtomicU32,
 }
 
 pub struct Engine {
@@ -105,6 +106,7 @@ impl Engine {
             song: Mutex::new(None),
             transport: Mutex::new(Transport::new()),
             shutdown: std::sync::atomic::AtomicBool::new(false),
+            rewind_window: std::sync::atomic::AtomicU32::new(u32::MAX),
         });
         let thread_shared = Arc::clone(&shared);
         let prefetch = thread::Builder::new()
@@ -142,6 +144,7 @@ impl Engine {
                 transport.gains.entry(stem.clone()).or_default();
             }
         }
+        song.set_keep_behind(self.shared.rewind_window.load(Ordering::Relaxed));
         *self.shared.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(song);
         self.prefetch_thread.unpark();
         Ok(())
@@ -155,6 +158,9 @@ impl Engine {
             if dur > 0 && transport.position >= dur {
                 transport.position = 0;
             }
+            // A fresh attempt at the chunk under the playhead, in case its file was only out
+            // of reach for a moment.
+            song.retry((transport.position / song.chunk_frames as u64) as u32);
         }
         transport.playing = song.is_some();
         transport.ended = false;
@@ -167,6 +173,23 @@ impl Engine {
 
     pub fn set_repeat_one(&mut self, repeat: bool) {
         self.transport().repeat_one = repeat;
+    }
+
+    /// How many decoded chunks stay in memory behind the playhead. Chunks older than that are
+    /// dropped as the song moves on, except the first, so starting over and repeating the whole
+    /// song need no decoding. Going further back decodes the chunk again.
+    ///
+    /// The default keeps every chunk, and a long song then holds all of its decoded audio:
+    /// four stems take 46 MB per 30 s chunk. The window applies to the songs loaded later and
+    /// to the current one at once.
+    pub fn set_rewind_window(&mut self, chunks: u32) {
+        self.shared.rewind_window.store(chunks, Ordering::Relaxed);
+        let Some(song) = self.song() else {
+            return;
+        };
+        song.set_keep_behind(chunks);
+        let playhead = (self.transport().position / song.chunk_frames as u64) as u32;
+        song.drop_before(playhead.saturating_sub(chunks));
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), CoreError> {
@@ -357,6 +380,12 @@ impl Engine {
                 break;
             }
             if !song.ready(idx) {
+                if song.failed(idx) {
+                    // The prefetch thread tried and said why. Asking again would not help.
+                    transport.playing = false;
+                    transport.buffering = false;
+                    break;
+                }
                 transport.buffering = true;
                 song.wanted.store(idx, Ordering::Relaxed);
                 self.prefetch_thread.unpark();
@@ -420,7 +449,7 @@ impl Engine {
             let pos_in_chunk = transport.position % chunk_frames;
             let remain = chunk_frames.saturating_sub(pos_in_chunk);
             let next = idx.saturating_add(1);
-            if next < song.chunk_count && remain < lead && !song.ready(next) {
+            if next < song.chunk_count && remain < lead && !song.ready(next) && !song.failed(next) {
                 song.wanted.store(next, Ordering::Relaxed);
                 self.prefetch_thread.unpark();
             }
@@ -521,8 +550,14 @@ fn render_shaped(
             None
         };
         if let Some(missing) = missing_frame {
-            transport.buffering = true;
             let idx = (missing / chunk_frames) as u32;
+            if song.failed(idx) {
+                // The prefetch thread tried and said why. Asking again would not help.
+                transport.playing = false;
+                transport.buffering = false;
+                break;
+            }
+            transport.buffering = true;
             song.wanted.store(idx, Ordering::Relaxed);
             prefetch.unpark();
             break;
@@ -569,7 +604,7 @@ fn render_shaped(
         if wrote % 64 == 0 {
             let ahead = (cursor as u64).saturating_add(lead);
             let ahead_idx = (ahead / chunk_frames) as u32;
-            if ahead_idx < song.chunk_count && !song.ready(ahead_idx) {
+            if ahead_idx < song.chunk_count && !song.ready(ahead_idx) && !song.failed(ahead_idx) {
                 song.wanted.store(ahead_idx, Ordering::Relaxed);
                 prefetch.unpark();
             }
@@ -644,7 +679,9 @@ fn prefetch_loop(shared: Arc<Shared>) {
             .clone();
         if let Some(song) = song {
             let idx = song.wanted.load(Ordering::Relaxed);
-            if idx != u32::MAX && !song.ready(idx) {
+            // A chunk that failed is not tried again until `Song::retry` lets it: retrying on
+            // every pass would keep the thread and a core busy for good.
+            if idx != u32::MAX && !song.ready(idx) && !song.failed(idx) {
                 if let Err(err) = song.decode_chunk(idx) {
                     shared
                         .transport
@@ -655,13 +692,17 @@ fn prefetch_loop(shared: Arc<Shared>) {
                 continue;
             }
         }
-        thread::park_timeout(Duration::from_millis(40));
+        // No timer: `render` and the loaders unpark the thread when they ask for a chunk.
+        // Looking every 40 ms for work that was not there cost more than everything else in
+        // the app while a song stood paused.
+        thread::park();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn tone(frames: usize, value: f32) -> Vec<f32> {
         vec![value; frames * 2]
@@ -733,6 +774,96 @@ mod tests {
             out.iter().all(|s| s.abs() < 1e-6),
             "first samples leaked: {out:?}"
         );
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_decoded_stops_playback_instead_of_being_asked_for_forever() {
+        let mut engine = Engine::new();
+        // Drums end after the first chunk, so nothing can ever make chunk 1 complete.
+        engine
+            .load_synthetic(
+                48_000,
+                1_000,
+                vec![
+                    ("vocals".into(), tone(3_000, 0.5)),
+                    ("drums".into(), tone(1_000, 0.5)),
+                ],
+            )
+            .unwrap();
+        engine.play();
+        let mut out = [0.0f32; 2_000];
+        engine.render(&mut out);
+        assert!((out[2] - 1.0).abs() < 1e-5, "chunk 0 plays: {}", out[2]);
+
+        let mut play_until_it_stops = |engine: &mut Engine| {
+            engine.play();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.is_playing() {
+                assert!(
+                    Instant::now() < deadline,
+                    "still asking for the broken chunk"
+                );
+                engine.render(&mut out);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!engine.is_buffering());
+            assert!(engine.position() >= 1_000.0 / 48_000.0);
+            assert!(
+                engine
+                    .last_error()
+                    .is_some_and(|error| error.contains("missing")),
+                "{:?}",
+                engine.last_error()
+            );
+        };
+        // The prefetch thread tries once; the engine gives up instead of asking on every pass.
+        play_until_it_stops(&mut engine);
+        // Play is one new attempt, which fails the same way.
+        play_until_it_stops(&mut engine);
+        // The part before the broken chunk is still there.
+        engine.seek(0.0).unwrap();
+        engine.play();
+        let mut out = [0.0f32; 2];
+        engine.render(&mut out);
+        assert!((out[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_rewind_window_drops_old_chunks_but_keeps_the_first() {
+        const CHUNK_BYTES: usize = 1_000 * 2 * size_of::<f32>();
+        let mut engine = Engine::new();
+        engine
+            .load_synthetic(48_000, 1_000, vec![("vocals".into(), tone(6_000, 0.5))])
+            .unwrap();
+        engine.play();
+        let mut out = vec![0.0f32; 5_000 * 2];
+        engine.render(&mut out);
+        assert_eq!(
+            engine.cached_pcm_bytes(),
+            6 * CHUNK_BYTES,
+            "every chunk is kept by default"
+        );
+
+        // The playhead is at the start of chunk 5, so chunks 3 and 4 are the two behind it.
+        engine.set_rewind_window(2);
+        assert_eq!(engine.cached_pcm_bytes(), 4 * CHUNK_BYTES);
+        let mut out = vec![0.0f32; 1_000 * 2];
+        engine.render(&mut out);
+        assert!(out.iter().all(|sample| *sample == 0.5), "chunk 5 plays on");
+        let mut out = [0.0f32; 2];
+        engine.render(&mut out);
+        assert_eq!(out, [0.0, 0.0]);
+        assert!(engine.ended());
+
+        // Starting over is the first chunk, which is never dropped.
+        engine.play();
+        let mut out = [0.0f32; 2];
+        engine.render(&mut out);
+        assert_eq!(out, [0.5, 0.5]);
+
+        // Setting the window again at the start changes nothing: chunk 0 stays.
+        engine.set_rewind_window(0);
+        assert_eq!(engine.cached_pcm_bytes(), 4 * CHUNK_BYTES);
     }
 
     #[test]

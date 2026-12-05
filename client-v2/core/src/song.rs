@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use crate::decode::decode_audio_file;
 use crate::manifest::parse_chunk_manifest;
@@ -34,6 +35,11 @@ pub struct Song {
     duration_frames: AtomicU64,
     /// Next chunk the prefetch thread should warm. `u32::MAX` means idle.
     pub wanted: AtomicU32,
+    /// Chunk whose last decode failed. `u32::MAX` means none.
+    failed: AtomicU32,
+    /// Decoded chunks kept behind the playhead; older ones are dropped when a chunk is
+    /// decoded. `u32::MAX`, the default, keeps every chunk. See `Engine::set_rewind_window`.
+    keep_behind: AtomicU32,
     decode_lock: Mutex<()>,
 }
 
@@ -83,6 +89,8 @@ impl Song {
             pcm,
             duration_frames: AtomicU64::new(chunk_count as u64 * chunk_frames as u64),
             wanted: AtomicU32::new(u32::MAX),
+            failed: AtomicU32::new(u32::MAX),
+            keep_behind: AtomicU32::new(u32::MAX),
             decode_lock: Mutex::new(()),
         });
 
@@ -132,6 +140,8 @@ impl Song {
             pcm: pcm_cells,
             duration_frames: AtomicU64::new(0),
             wanted: AtomicU32::new(u32::MAX),
+            failed: AtomicU32::new(u32::MAX),
+            keep_behind: AtomicU32::new(u32::MAX),
             decode_lock: Mutex::new(()),
         });
         for (si, (_, samples)) in stems.into_iter().enumerate() {
@@ -202,51 +212,126 @@ impl Song {
             .clone()
     }
 
+    /// Whether the last attempt to decode `idx` failed. The engine does not ask for it again
+    /// until [`Song::retry`].
+    pub fn failed(&self, idx: u32) -> bool {
+        self.failed.load(Ordering::Relaxed) == idx
+    }
+
+    /// Lets the engine ask for `idx` again.
+    pub fn retry(&self, idx: u32) {
+        if self.failed(idx) {
+            self.failed.store(u32::MAX, Ordering::Relaxed);
+        }
+    }
+
+    /// How many decoded chunks stay behind the playhead. See `Engine::set_rewind_window`.
+    pub fn set_keep_behind(&self, chunks: u32) {
+        self.keep_behind.store(chunks, Ordering::Relaxed);
+    }
+
+    /// Drops the decoded audio of every chunk before `exclusive`, except the first: starting
+    /// over, and repeating the whole song, then need no decoding.
+    pub fn drop_before(&self, exclusive: u32) {
+        for before in 1..exclusive.min(self.chunk_count) {
+            for stem in &self.pcm {
+                *stem[before as usize]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    /// Makes room once chunk `idx` is decoded. It is the playhead's chunk or the next one,
+    /// so the window ends one chunk short of it.
+    fn make_room(&self, idx: u32) {
+        let keep = self.keep_behind.load(Ordering::Relaxed);
+        self.drop_before(idx.saturating_sub(keep.saturating_add(1)));
+    }
+
     pub fn decode_chunk(&self, idx: u32) -> Result<(), CoreError> {
         if idx >= self.chunk_count || self.ready(idx) {
             return Ok(());
         }
         let _guard = self.decode_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let is_last = idx + 1 == self.chunk_count;
-        for (si, stem) in self.stems.iter().enumerate() {
-            if self.pcm[si][idx as usize]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-            {
-                continue;
-            }
-            if self.ext == "pcm" {
-                return Err(CoreError::Message("synthetic chunk missing".into()));
-            }
-            let path = self.chunk_path(stem, idx);
-            let decoded = decode_audio_file(&path)?;
-            if decoded.sample_rate != self.sample_rate {
-                return Err(CoreError::Message(format!(
-                    "{} is {} Hz, expected {}",
-                    path.display(),
-                    decoded.sample_rate,
-                    self.sample_rate
-                )));
-            }
-            let chunk = fit_chunk(decoded.stereo, is_last, self.chunk_frames)?;
-            let prev = idx.checked_sub(1).and_then(|index| self.chunk(si, index));
-            let next = self.chunk(si, idx + 1);
-            let mut samples = chunk.samples;
-            smooth_chunk_edges(
-                &mut samples,
-                CHANNELS,
-                prev.as_ref().map(|chunk| chunk.samples.as_slice()),
-                next.as_ref().map(|chunk| chunk.samples.as_slice()),
-            );
-            let frames = samples.len() / CHANNELS;
-            *self.pcm[si][idx as usize]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ChunkPcm { samples, frames }));
+        if self.ready(idx) {
+            return Ok(());
         }
+        let is_last = idx + 1 == self.chunk_count;
+        // One thread per stem: the files do not depend on each other, so four decoders finish
+        // in about a quarter of the time. That is the wait when a song opens or the playhead
+        // jumps to a chunk that was never decoded.
+        let decoded: Vec<Result<(), CoreError>> = thread::scope(|scope| {
+            let decoders: Vec<_> = self
+                .stems
+                .iter()
+                .enumerate()
+                .filter(|(si, _)| {
+                    self.cell(*si, idx)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                })
+                .map(|(si, _)| scope.spawn(move || self.decode_stem(si, idx, is_last)))
+                .collect();
+            decoders
+                .into_iter()
+                .map(|decoder| {
+                    decoder
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        // The first stem that failed names the error, as when they were decoded in turn.
+        if let Some(error) = decoded.into_iter().find_map(Result::err) {
+            self.failed.store(idx, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.retry(idx);
+        self.make_room(idx);
         if is_last {
             self.recompute_duration();
         }
+        Ok(())
+    }
+
+    fn cell(&self, stem: usize, idx: u32) -> &Mutex<Option<Arc<ChunkPcm>>> {
+        &self.pcm[stem][idx as usize]
+    }
+
+    /// Decodes one stem of chunk `idx` and publishes it.
+    fn decode_stem(&self, si: usize, idx: u32, is_last: bool) -> Result<(), CoreError> {
+        let cell = self.cell(si, idx);
+        if cell.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        if self.ext == "pcm" {
+            return Err(CoreError::Message("synthetic chunk missing".into()));
+        }
+        let path = self.chunk_path(&self.stems[si], idx);
+        let decoded = decode_audio_file(&path)?;
+        if decoded.sample_rate != self.sample_rate {
+            return Err(CoreError::Message(format!(
+                "{} is {} Hz, expected {}",
+                path.display(),
+                decoded.sample_rate,
+                self.sample_rate
+            )));
+        }
+        let chunk = fit_chunk(decoded.stereo, is_last, self.chunk_frames)?;
+        let prev = idx.checked_sub(1).and_then(|index| self.chunk(si, index));
+        let next = self.chunk(si, idx + 1);
+        let mut samples = chunk.samples;
+        smooth_chunk_edges(
+            &mut samples,
+            CHANNELS,
+            prev.as_ref().map(|chunk| chunk.samples.as_slice()),
+            next.as_ref().map(|chunk| chunk.samples.as_slice()),
+        );
+        let frames = samples.len() / CHANNELS;
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(ChunkPcm { samples, frames }));
         Ok(())
     }
 
