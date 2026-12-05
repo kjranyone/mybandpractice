@@ -6,3 +6,10 @@ members = ["core", "host", "ffi", "windows"]
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+# dev.ps1 runs the debug build. The workspace crates stay unoptimized, so incremental builds
+# stay quick and a debugger can step through them. Dependencies are optimized: unoptimized,
+# the Opus decoder takes five times the cycles, and GPUI is slow enough to make the window
+# stutter. They are built once, whenever the toolchain or a version changes.
+[profile.dev.package."*"]
+opt-level = 3
