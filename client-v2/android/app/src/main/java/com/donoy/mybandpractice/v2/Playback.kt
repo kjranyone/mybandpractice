@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import com.donoy.mybandpractice.v2.core.Player
+import java.io.File
 import java.util.concurrent.Executors
 
 /** AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_EXCLUSIVE, which is hidden from the SDK. */
@@ -42,6 +43,11 @@ object Playback {
     /** Paused because another app took the focus for a moment. */
     @Volatile var waitingForFocus = false
         private set
+    /**
+     * The waveforms decoded so far, and those of earlier runs. They outlive the model, as
+     * the player does.
+     */
+    val waveforms = WaveformCache()
 
     interface Listener {
         /** Shows a song that the service loaded while the model was not involved. */
@@ -64,6 +70,7 @@ object Playback {
         if (player != null) return
         app = context.applicationContext
         prefs = app.getSharedPreferences("mbp", Context.MODE_PRIVATE)
+        waveforms.store = File(app.cacheDir, "waveforms")
         player = try {
             Player()
         } catch (err: Throwable) {

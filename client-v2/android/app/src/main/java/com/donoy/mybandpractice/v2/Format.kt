@@ -1,5 +1,11 @@
 package com.donoy.mybandpractice.v2
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.log10
@@ -12,6 +18,8 @@ const val MAX_GAIN_DB = 6.0
 const val MAX_GAIN = 1.995262314968879
 const val UNITY_POS = 0.8
 const val MIN_LOOP = 0.25
+/** Bars of the waveform on the seek bar. */
+const val WAVE_BARS = 140
 
 val STEM_ORDER = listOf("vocals", "drums", "bass", "other")
 val PITCH_PRESETS = listOf(-5, -2, -1, 0, 1, 2, 5)
@@ -185,6 +193,117 @@ fun downsamplePeaks(hi: FloatArray, bars: Int): FloatArray {
         out[i] = peak
     }
     return out
+}
+
+/**
+ * The waveforms decoded so far, the least recently used gone first. With a [store] folder
+ * there are also the ones decoded in earlier runs of the app, a few hundred bytes each.
+ * Decoding the mix of a song keeps a core busy for a second, and coming back to a song
+ * should not pay that again, not after a restart either.
+ */
+class WaveformCache(private val capacity: Int = 32) {
+    /**
+     * Where the waveforms go to outlive the process. Null until the app has opened its
+     * files, and all there is without one is what this process decoded.
+     */
+    @Volatile
+    var store: File? = null
+
+    private val bars = object : LinkedHashMap<String, FloatArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>): Boolean = size > capacity
+    }
+
+    val size: Int get() = bars.size
+
+    /** The waveform of `key` decoded in this process, or null. */
+    @Synchronized
+    fun get(key: String): FloatArray? = bars[key]
+
+    /** The waveform of `key` from this process or from an earlier run, or null. */
+    @Synchronized
+    fun load(key: String): FloatArray? = bars[key] ?: read(key)?.also { bars[key] = it }
+
+    @Synchronized
+    fun put(key: String, waveform: FloatArray) {
+        bars[key] = waveform
+        write(key, waveform)
+    }
+
+    /**
+     * The file of a waveform holds the waveform with its key around it, so that a clash of
+     * two hashed file names cannot pass one song's waveform off as another's.
+     */
+    private fun encode(key: String, waveform: FloatArray): ByteArray = ByteArrayOutputStream().use { bytes ->
+        DataOutputStream(bytes).use { out ->
+            out.writeBytes(MAGIC)
+            out.writeInt(VERSION)
+            val keyBytes = key.toByteArray(Charsets.UTF_8)
+            out.writeInt(keyBytes.size)
+            out.write(keyBytes)
+            out.writeInt(waveform.size)
+            for (v in waveform) out.writeFloat(v)
+        }
+        bytes.toByteArray()
+    }
+
+    private fun decode(key: String, bytes: ByteArray): FloatArray? = runCatching {
+        DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+            val magic = ByteArray(MAGIC.length)
+            input.readFully(magic)
+            val marked = magic.contentEquals(MAGIC.toByteArray(Charsets.US_ASCII))
+            if (!marked || input.readInt() != VERSION) return null
+            val keyBytes = ByteArray(input.readInt().coerceIn(0, 4096))
+            input.readFully(keyBytes)
+            if (keyBytes.toString(Charsets.UTF_8) != key) return null
+            val count = input.readInt()
+            if (count !in 1..8192) return null
+            FloatArray(count) { input.readFloat() }
+        }
+    }.getOrNull()
+
+    private fun read(key: String): FloatArray? {
+        val file = store?.let { File(it, "${fileName(key)}.$EXTENSION") } ?: return null
+        if (!file.isFile) return null
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        return decode(key, bytes)
+    }
+
+    private fun write(key: String, waveform: FloatArray) {
+        val dir = store ?: return
+        // Written beside the others and renamed over, so that a file is either whole or not there.
+        runCatching {
+            dir.mkdirs()
+            val file = File(dir, "${fileName(key)}.$EXTENSION")
+            val temp = File.createTempFile(file.name, ".tmp", dir)
+            try {
+                temp.writeBytes(encode(key, waveform))
+                if (!temp.renameTo(file)) temp.delete()
+            } catch (err: Throwable) {
+                temp.delete()
+            }
+        }
+    }
+
+    companion object {
+        private const val MAGIC = "MBPW"
+        /**
+         * Bumped when what a file holds changes, its layout or the number of bars, so that
+         * the files of an older app are not read.
+         */
+        private const val VERSION = 1
+        private const val EXTENSION = "wave"
+        private const val HEX = "0123456789abcdef"
+
+        /** The name of the file of `key` in the store: a hash, as a key has slashes and colons. */
+        internal fun fileName(key: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            val name = StringBuilder()
+            for (i in 0 until 16) {
+                name.append(HEX[(digest[i].toInt() shr 4) and 15]).append(HEX[digest[i].toInt() and 15])
+            }
+            return name.toString()
+        }
+    }
 }
 
 fun syntheticPeaks(seed: String, bars: Int = 160): FloatArray {

@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.toSize
 import com.donoy.mybandpractice.v2.MIN_LOOP
 import com.donoy.mybandpractice.v2.PlaybackMode
 import com.donoy.mybandpractice.v2.PracticeModel
+import com.donoy.mybandpractice.v2.WAVE_BARS
 import com.donoy.mybandpractice.v2.formatGain
 import com.donoy.mybandpractice.v2.formatTimePrecise
 import com.donoy.mybandpractice.v2.nextMarkLabel
@@ -185,9 +186,8 @@ private fun Info(
 @Composable
 private fun Waveform(model: PracticeModel, disabled: Boolean, onEditMarker: (String) -> Unit) {
     val song = model.current
-    val peaks = if (model.peaks.size >= 8) model.peaks else syntheticPeaks(song?.slug ?: "empty", 140)
+    val peaks = if (model.peaks.size >= 8) model.peaks else syntheticPeaks(song?.slug ?: "empty", WAVE_BARS)
     val duration = model.duration.coerceAtLeast(0.01f)
-    val loop = model.loop
     var widthPx by remember { mutableFloatStateOf(1f) }
     var lastTap by remember { mutableLongStateOf(0L) }
     var lastX by remember { mutableFloatStateOf(0f) }
@@ -280,6 +280,9 @@ private fun Waveform(model: PracticeModel, disabled: Boolean, onEditMarker: (Str
             // In its own layer, and reading the playhead while it draws: the ten updates a
             // second redraw these bars and nothing above them.
             Canvas(Modifier.fillMaxSize().graphicsLayer()) {
+                // The loop is read here like the playhead: dragging a handle then only
+                // redraws this layer, and composes nothing again.
+                val loop = model.loop
                 val progress = (model.position / duration).coerceIn(0f, 1f)
                 val played = progress * size.width
                 val loopLeft = loop?.let { (it.first / duration * size.width).toFloat() }

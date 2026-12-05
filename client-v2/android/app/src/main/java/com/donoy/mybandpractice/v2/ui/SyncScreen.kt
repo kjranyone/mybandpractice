@@ -303,13 +303,17 @@ private fun qrBitmap(payload: String): androidx.compose.ui.graphics.ImageBitmap 
     )
     val size = 640
     val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, size, size, hints)
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    // Every pixel in one call. Setting them one by one held the main thread for half a second.
+    val ink = 0xFF0B0D11.toInt()
+    val paper = 0xFFFFFFFF.toInt()
+    val pixels = IntArray(size * size)
+    var i = 0
     for (y in 0 until size) {
         for (x in 0 until size) {
-            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF0B0D11.toInt() else 0xFFFFFFFF.toInt())
+            pixels[i++] = if (matrix.get(x, y)) ink else paper
         }
     }
-    return bmp.asImageBitmap()
+    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888).asImageBitmap()
 }
 
 @Composable

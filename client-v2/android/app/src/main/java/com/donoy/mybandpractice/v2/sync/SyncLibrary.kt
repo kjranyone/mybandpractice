@@ -8,6 +8,25 @@ import java.security.MessageDigest
 const val SYNC_CHUNK = 16 * 1024
 const val SYNC_LOW_BUFFER = 1024 * 1024
 
+/** How far apart two transfer updates reach the screen. */
+const val PROGRESS_EVERY_MS = 100L
+
+/**
+ * Lets transfer progress through at most once every [everyMs], and always once the work is
+ * done. A chunk is 16 KB, so without the gate a transfer posted an event to the main thread
+ * hundreds of times a second, each recomposing the dialog's progress.
+ */
+class ProgressGate(private val everyMs: Long = PROGRESS_EVERY_MS) {
+    private var last = Long.MIN_VALUE
+
+    @Synchronized
+    fun allow(now: Long, done: Long, total: Long): Boolean {
+        if (done < total && last != Long.MIN_VALUE && now - last < everyMs) return false
+        last = now
+        return true
+    }
+}
+
 data class SyncFile(val name: String, val bytes: Long, val sha256: String)
 
 data class SyncSong(

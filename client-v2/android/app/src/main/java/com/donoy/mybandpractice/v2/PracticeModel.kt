@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.donoy.mybandpractice.v2.core.Player
 import com.donoy.mybandpractice.v2.core.waveformPeaks
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,6 +42,11 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
     private var peakJob: Job? = null
     private var endHandled = false
     private var dragging = false
+    private var ticks = 0
+    private var failureShown = false
+    /** The mixer and the loop of a song: written once their values stop changing. */
+    private val mixerWrite = DebouncedWrite(viewModelScope)
+    private val loopWrite = DebouncedWrite(viewModelScope)
 
     var songs by mutableStateOf<List<SongRecord>>(emptyList())
         private set
@@ -504,10 +510,13 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
         Playback.listener = null
         saveJob?.cancel()
         current?.let { flushPractice(it) }
+        mixerWrite.flush()
+        loopWrite.flush()
         Playback.saveProgress()
     }
 
     private fun tick() {
+        ticks++
         val bridge = Playback.audio ?: return
         // One call for all of it: asking UniFFI for each field cost a good part of a
         // millisecond apiece, ten times a second.
@@ -517,8 +526,15 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
         if (transport.duration > 0) duration = transport.duration.toFloat()
         if (!dragging && current != null) position = transport.position.toFloat()
         if (transport.failed) {
-            val err = bridge.lastError()
-            if (err.isNotEmpty()) status = err
+            // The text behind the flag costs a UniFFI call, and the flag can stay up for a
+            // whole song: read it when it appears, then once a second for a new message.
+            if (!failureShown || ticks % 10 == 0) {
+                failureShown = true
+                val err = bridge.lastError()
+                if (err.isNotEmpty()) status = err
+            }
+        } else {
+            failureShown = false
         }
         Playback.outputError?.let { status = it }
         val region = loop
@@ -602,15 +618,25 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadPeaks(song: SongRecord) {
         peakJob?.cancel()
-        peaks = syntheticPeaks(song.slug, 140)
-        val file = mainMixFile(song) ?: return
+        val file = mainMixFile(song)
+        // The size and the time say whether a waveform decoded earlier is still this file's.
+        val key = file?.let { "${it.absolutePath}:${it.length()}:${it.lastModified()}" }
+        // Read here, on the main thread: the file of an earlier run is a few hundred bytes,
+        // and reading it before the first frame keeps the placeholder waveform from showing.
+        val known = key?.let(Playback.waveforms::load)
+        if (known != null) {
+            peaks = known
+            return
+        }
+        peaks = syntheticPeaks(song.slug, WAVE_BARS)
+        if (file == null || key == null) return
         peakJob = viewModelScope.launch {
-            val real = withContext(Dispatchers.IO) {
+            val bars = withContext(Dispatchers.IO) {
                 runCatching { waveformPeaks(file.absolutePath, 2048u).toFloatArray() }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { real -> downsamplePeaks(real, WAVE_BARS).also { Playback.waveforms.put(key, it) } }
             }
-            if (real != null && real.isNotEmpty() && current?.slug == song.slug) {
-                peaks = downsamplePeaks(real, 140)
-            }
+            if (bars != null && current?.slug == song.slug) peaks = bars
         }
     }
 
@@ -620,6 +646,10 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun persistMixer() {
+        mixerWrite.post { writeMixer() }
+    }
+
+    private fun writeMixer() {
         val stems = JSONObject()
         for ((k, v) in stemGains) stems.put(k, v.toDouble())
         prefs.edit()
@@ -643,10 +673,16 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
         return base
     }
 
+    /** Remembers the loop of the current song, once it has gone a moment without moving. */
     private fun rememberLoop() {
         val slug = current?.slug ?: return
-        val all = runCatching { JSONObject(prefs.getString("loops", "{}") ?: "{}") }.getOrElse { JSONObject() }
         val region = loop
+        val enabled = loopEnabled
+        loopWrite.post { writeLoop(slug, region, enabled) }
+    }
+
+    private fun writeLoop(slug: String, region: Pair<Double, Double>?, enabled: Boolean) {
+        val all = runCatching { JSONObject(prefs.getString("loops", "{}") ?: "{}") }.getOrElse { JSONObject() }
         if (region == null) {
             all.remove(slug)
         } else {
@@ -655,7 +691,7 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
                 JSONObject()
                     .put("start", region.first)
                     .put("end", region.second)
-                    .put("enabled", loopEnabled),
+                    .put("enabled", enabled),
             )
         }
         prefs.edit().putString("loops", all.toString()).apply()
@@ -673,5 +709,32 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
         loopStart = o.getDouble("start")
         loopEnd = o.getDouble("end")
         loopEnabled = o.optBoolean("enabled")
+    }
+}
+
+/**
+ * A write that waits for its values to settle: each call replaces the write before it and
+ * starts the delay over, so a fader that changes dozens of times a second is written once.
+ * [flush] writes what is still waiting. Confined to the thread of [scope].
+ */
+internal class DebouncedWrite(private val scope: CoroutineScope, private val settleMs: Long = 400) {
+    private var job: Job? = null
+    private var pending: (() -> Unit)? = null
+
+    fun post(write: () -> Unit) {
+        job?.cancel()
+        pending = write
+        job = scope.launch {
+            delay(settleMs)
+            write()
+            pending = null
+        }
+    }
+
+    fun flush() {
+        job?.cancel()
+        job = null
+        pending?.invoke()
+        pending = null
     }
 }

@@ -3,6 +3,7 @@ package com.donoy.mybandpractice.v2.sync
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,7 @@ class SyncSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val transferComplete = AtomicBoolean(false)
+    private val progressGate = ProgressGate()
     private val gathered = ArrayList<String>()
     private val iceDone = CompletableDeferred<Unit>()
     private val channelOpen = CompletableDeferred<Unit>()
@@ -286,7 +288,7 @@ class SyncSession(
         }
         file.received += payload.size
         totalReceived += payload.size
-        emit(SyncEvent.Transfer(file.name, totalReceived, totalBytes))
+        progress(file.name, totalReceived, totalBytes)
         if (file.received >= file.bytes) finishFile(file)
     }
 
@@ -392,7 +394,7 @@ class SyncSession(
                         drain()
                         sendBinary(frame(id, seq++, buf.copyOf(n)))
                         sent += n
-                        emit(SyncEvent.Transfer(file.name, sent, total))
+                        progress(file.name, sent, total)
                     }
                 }
                 val ok = withTimeoutOrNull(180_000) { ack.await() } ?: false
@@ -441,6 +443,12 @@ class SyncSession(
     private fun emit(event: SyncEvent) {
         if (closed.get() && event !is SyncEvent.Failed) return
         main.post { onEvent(event) }
+    }
+
+    private fun progress(name: String, done: Long, total: Long) {
+        if (progressGate.allow(SystemClock.uptimeMillis(), done, total)) {
+            emit(SyncEvent.Transfer(name, done, total))
+        }
     }
 
     private fun fail(message: String) {
