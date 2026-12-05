@@ -3,10 +3,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, img, point, prelude::*, px, rgb, size, Bounds, Context, Div, ElementId,
-    FontWeight, KeyDownEvent, MouseButton, Pixels, SharedString, Stateful, Window,
+    canvas, div, fill, img, point, prelude::*, px, rgb, size, uniform_list, Bounds, Context, Div,
+    ElementId, FontWeight, KeyDownEvent, MouseButton, Pixels, SharedString, Stateful, Window,
 };
 use mbp_core::MAX_GAIN;
+use std::ops::Range;
 
 use crate::audio::WAVE_BARS;
 use crate::chords::{self, ChordChart};
@@ -275,16 +276,23 @@ impl Player {
                     }),
             )
             .child(
-                div()
-                    .id("song-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .children(
-                        visible
-                            .into_iter()
-                            .map(|index| self.library_song(index, cx)),
-                    ),
+                // Only the rows in view are built, so a large library costs what a small one does.
+                uniform_list(
+                    "song-list",
+                    visible.len(),
+                    cx.processor(move |player, range: Range<usize>, _, cx| {
+                        range
+                            .map(|row| {
+                                // A uniform list counts a row's margin as part of the row's
+                                // height only from inside a wrapper.
+                                div().child(player.library_song(visible[row], cx))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .px_2(),
             )
     }
 
@@ -592,22 +600,27 @@ impl Player {
                                         }),
                                 )
                                 .child(
-                                    column()
-                                        .id((
-                                            "playlist-contents",
-                                            self.playlist.unwrap_or(usize::MAX),
-                                        ))
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .px_4()
-                                        .pb_3()
-                                        .gap_1()
-                                        .children(rows.into_iter().enumerate().map(
-                                            |(position, index)| {
-                                                self.playlist_song(index, position, count, cx)
-                                            },
-                                        )),
+                                    // Only the rows in view are built, like the sidebar's list.
+                                    uniform_list(
+                                        ("playlist-contents", self.playlist.unwrap_or(usize::MAX)),
+                                        rows.len(),
+                                        cx.processor(move |player, range: Range<usize>, _, cx| {
+                                            range
+                                                .map(|position| {
+                                                    div().pb_1().child(player.playlist_song(
+                                                        rows[position],
+                                                        position,
+                                                        count,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px_4()
+                                    .pb_3(),
                                 ),
                         ),
                 ),
@@ -757,14 +770,20 @@ impl Player {
                     .on_mouse_move(cx.listener(
                         move |player, event: &gpui::MouseMoveEvent, _, cx| {
                             let ratio = slider_value(movement.get(), event.position.x);
-                            if event.pressed_button == Some(MouseButton::Left)
-                                && player.seek_preview.is_some()
-                            {
-                                player.seek_preview = Some(ratio);
+                            let dragging = event.pressed_button == Some(MouseButton::Left)
+                                && player.seek_preview.is_some();
+                            let mark = if dragging {
+                                &mut player.seek_preview
                             } else {
-                                player.seek_hover = Some(ratio);
+                                &mut player.seek_hover
+                            };
+                            // The mouse reports far more often than the window draws, and a
+                            // vertical move does not move the line at all. Redraw only when
+                            // something on screen would change.
+                            if *mark != Some(ratio) {
+                                *mark = Some(ratio);
+                                cx.notify();
                             }
-                            cx.notify();
                         },
                     ))
                     .on_hover(cx.listener(|player, hovering: &bool, _, cx| {
@@ -1468,23 +1487,36 @@ fn sync_qr(qr: &qrcode::QrCode) -> impl IntoElement {
     // Whole-pixel modules and the four-module quiet zone improve phone scanning.
     let scale = (280 / (width + 8)).max(2) as f32;
     let extent = px((width + 8) as f32 * scale);
+    // One quad per run of dark modules in a row, not one per module: the data region is about
+    // half dark in runs of two, so this is about half the quads for the same picture. The
+    // overlay repaints with every progress event of the transfer.
+    let mut runs = Vec::new();
+    for (row, line) in colors.chunks_exact(width).enumerate() {
+        let mut start = None;
+        for (column, color) in line.iter().enumerate() {
+            if color == &qrcode::Color::Dark {
+                start.get_or_insert(column);
+            } else if let Some(from) = start.take() {
+                runs.push((row, from, column));
+            }
+        }
+        if let Some(from) = start {
+            runs.push((row, from, width));
+        }
+    }
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             window.paint_quad(fill(bounds, gpui::white()));
-            let start = bounds.origin + point(px(4. * scale), px(4. * scale));
-            for (index, color) in colors.into_iter().enumerate() {
-                if color == qrcode::Color::Dark {
-                    let origin = start
-                        + point(
-                            px((index % width) as f32 * scale),
-                            px((index / width) as f32 * scale),
-                        );
-                    window.paint_quad(fill(
-                        Bounds::new(origin, size(px(scale), px(scale))),
-                        gpui::black(),
-                    ));
-                }
+            let origin = bounds.origin + point(px(4. * scale), px(4. * scale));
+            for (row, from, to) in runs {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        origin + point(px(from as f32 * scale), px(row as f32 * scale)),
+                        size(px((to - from) as f32 * scale), px(scale)),
+                    ),
+                    gpui::black(),
+                ));
             }
         },
     )

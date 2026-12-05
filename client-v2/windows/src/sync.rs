@@ -3,7 +3,8 @@ use std::fs;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -121,17 +122,27 @@ impl Sender {
         let (answer, answer_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel();
         std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            let stopped = Arc::new(AtomicBool::new(false));
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .map_err(anyhow::Error::from)
-                .and_then(|runtime| runtime.block_on(async {
-                    let peer = peer(false).await?;
-                    let result = tokio::select! {
-                        _ = cancel_rx => Ok(false),
-                    result = send(&peer, songs, lists, answer_rx, &events, false) => result.map(|()| true),
-                    };
-                    let _ = peer.close().await;
-                    result
-                }));
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        let peer = peer(false).await?;
+                        let sending =
+                            send(&peer, songs, lists, answer_rx, &events, false, &stopped);
+                        let result = tokio::select! {
+                            _ = cancel_rx => Ok(false),
+                        result = sending => result.map(|()| true),
+                        };
+                        // The library may still be hashing in the background after a cancel or a
+                        // failure. It stops with the sync.
+                        stopped.store(true, Ordering::Relaxed);
+                        let _ = peer.close().await;
+                        result
+                    })
+                });
             match result {
                 Ok(true) => {
                     let _ = events.send(Event::Complete);
@@ -167,7 +178,14 @@ async fn send(
     answer: oneshot::Receiver<RTCSessionDescription>,
     events: &mpsc::Sender<Event>,
     loopback: bool,
+    stopped: &Arc<AtomicBool>,
 ) -> Result<()> {
+    // Hashing a library takes seconds. It runs while the other device reads the code and picks
+    // its songs, so that the manifest is ready when the answer comes back.
+    let manifest = tokio::task::spawn_blocking({
+        let stopped = stopped.clone();
+        move || build_manifest(songs, lists, &stopped)
+    });
     let channel = peer.create_data_channel("mbp-sync", None).await?;
     let (opened, channel_open) = oneshot::channel();
     channel.on_open(Box::new(move || {
@@ -204,8 +222,7 @@ async fn send(
         .await
         .context("Could not connect on the local network")??;
     events.send(Event::Status("Reading library…".into()))?;
-    let (manifest, sources) =
-        tokio::task::spawn_blocking(move || build_manifest(songs, lists)).await??;
+    let (manifest, sources) = manifest.await??;
     let manifest_text =
         serde_json::to_string(&json!({ "type": "manifest", "manifest": &manifest }))?;
     ensure!(
@@ -520,6 +537,7 @@ struct ManifestFile {
 fn build_manifest(
     songs: Vec<SongEntry>,
     lists: Vec<Setlist>,
+    stopped: &AtomicBool,
 ) -> Result<(Manifest, HashMap<String, PathBuf>)> {
     let mut sources = HashMap::new();
     let mut manifest = Manifest {
@@ -537,6 +555,7 @@ fn build_manifest(
             &format!("{prefix}/stems/chunks"),
             &mut files,
             &mut sources,
+            stopped,
         )?;
         for entry in fs::read_dir(song_dir)? {
             let entry = entry?;
@@ -553,6 +572,7 @@ fn build_manifest(
                     format!("{prefix}/{name}"),
                     &mut files,
                     &mut sources,
+                    stopped,
                 )?;
             }
         }
@@ -591,6 +611,7 @@ fn build_manifest(
             format!("setlists/{id}.json"),
             &mut files,
             &mut sources,
+            stopped,
         )?;
         if let Some(file) = files.first() {
             manifest.setlists.push(ManifestSetlist {
@@ -610,6 +631,7 @@ fn add_chunks(
     prefix: &str,
     files: &mut Vec<ManifestFile>,
     sources: &mut HashMap<String, PathBuf>,
+    stopped: &AtomicBool,
 ) -> Result<()> {
     ensure!(
         fs::symlink_metadata(chunks)?.file_attributes() & REPARSE_POINT == 0,
@@ -621,6 +643,7 @@ fn add_chunks(
         format!("{prefix}/chunks.json"),
         files,
         sources,
+        stopped,
     )?;
     for entry in fs::read_dir(chunks)? {
         let entry = entry?;
@@ -647,6 +670,7 @@ fn add_chunks(
                     format!("{prefix}/{stem}/{name}"),
                     files,
                     sources,
+                    stopped,
                 )?;
             }
         }
@@ -663,7 +687,10 @@ fn add_file(
     name: String,
     files: &mut Vec<ManifestFile>,
     sources: &mut HashMap<String, PathBuf>,
+    stopped: &AtomicBool,
 ) -> Result<()> {
+    // Checked between files, so a sync that ended does not keep reading the disk.
+    ensure!(!stopped.load(Ordering::Relaxed), "Sync stopped.");
     if fs::symlink_metadata(&path)?.file_attributes() & REPARSE_POINT != 0 {
         return Ok(());
     }
@@ -697,7 +724,6 @@ fn add_file(
 mod tests {
     use super::*;
     use crate::library;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn pairs_and_sends_requested_audio_with_ordered_frames() -> Result<()> {
@@ -720,8 +746,10 @@ mod tests {
         let receiver = peer(true).await?;
         let (events, offer_events) = mpsc::channel();
         let (answer, answer_rx) = oneshot::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
         let mut task = tokio::spawn({
             let sender = sender.clone();
+            let stopped = stopped.clone();
             async move {
                 send(
                     &sender,
@@ -730,6 +758,7 @@ mod tests {
                     answer_rx,
                     &events,
                     true,
+                    &stopped,
                 )
                 .await
             }

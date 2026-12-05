@@ -6,6 +6,11 @@ use mbp_core::{resolve_chunks_dir, Engine};
 
 use crate::chords::ChordChart;
 
+/// Decoded audio kept behind the playhead: two 30 s chunks, so that a skip back of a minute is
+/// still immediate. The first chunk always stays. Without a window a long song holds all of
+/// its decoded audio: 46 MB per chunk of four stems.
+const REWIND_CHUNKS: u32 = 2;
+
 #[derive(Clone)]
 pub struct SongEntry {
     pub chunks: PathBuf,
@@ -98,6 +103,7 @@ impl SongEntry {
 
     pub fn load(&self) -> Result<LoadedSong, String> {
         let mut engine = Engine::new();
+        engine.set_rewind_window(REWIND_CHUNKS);
         engine
             .load_chunks_dir(&self.chunks)
             .map_err(|e| e.to_string())?;
