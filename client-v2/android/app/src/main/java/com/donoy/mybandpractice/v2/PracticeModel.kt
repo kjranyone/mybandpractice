@@ -188,16 +188,18 @@ class PracticeModel(app: Application) : AndroidViewModel(app) {
             val context = getApplication<Application>()
             val nextSongs = scanSongs(context)
             val nextLists = scanSetlists(context)
-            val nextSizes = nextSongs.associate { it.slug to directoryBytes(it.dir) }
             withContext(Dispatchers.Main) {
                 songs = nextSongs
                 setlists = nextLists
-                sizes = nextSizes
                 if (activeSetlist == null) modeId = null
                 current?.slug?.let { slug ->
                     current = nextSongs.find { it.slug == slug }
                 }
             }
+            // The sizes come after the list: walking every song folder takes longer than
+            // scanning it, and only the manager shows them.
+            val nextSizes = nextSongs.associate { it.slug to directoryBytes(it.dir) }
+            withContext(Dispatchers.Main) { sizes = nextSizes }
         }
     }
 
