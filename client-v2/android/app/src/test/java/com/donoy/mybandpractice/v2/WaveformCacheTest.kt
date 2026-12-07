@@ -82,6 +82,22 @@ class WaveformCacheTest {
     }
 
     @Test
+    fun theFileIsTheOneTheWindowsClientReadsAndWrites() {
+        // `MBPW`, version 1, the key `a` of one byte, three bars of 0.25, 0.5 and 1: every
+        // number of four bytes, big-endian, as DataOutputStream writes them.
+        val file = byteArrayOf(
+            0x4d, 0x42, 0x50, 0x57, 0, 0, 0, 1, 0, 0, 0, 1, 'a'.code.toByte(), 0, 0, 0, 3,
+            0x3e, 0x80.toByte(), 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80.toByte(), 0, 0,
+        )
+        assertEquals("ca978112ca1bbdcafac231b39a23dc4d", WaveformCache.fileName("a"))
+        val store = folder.newFolder("waveforms")
+        File(store, "${WaveformCache.fileName("a")}.wave").writeBytes(file)
+        assertTrue(cacheIn(store).load("a")!!.contentEquals(floatArrayOf(0.25f, 0.5f, 1f)))
+        // what was written for another key is not passed off as this one's
+        assertNull(cacheIn(store).load("b"))
+    }
+
+    @Test
     fun withoutAStoreThereAreOnlyTheWaveformsOfThisProcess() {
         val cache = WaveformCache()
         cache.put("a", floatArrayOf(0.75f))

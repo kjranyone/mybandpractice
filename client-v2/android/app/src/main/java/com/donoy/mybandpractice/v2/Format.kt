@@ -296,8 +296,9 @@ class WaveformCache(private val capacity: Int = 32) {
     companion object {
         private const val MAGIC = "MBPW"
         /**
-         * Bumped when what a file holds changes, its layout or the number of bars, so that
-         * the files of an older app are not read.
+         * Bumped when the layout of a file changes, so that the files of an older app are not
+         * read. The count of bars is in the file: this app keeps 140 of them, the Windows
+         * client 1024, in files of the same layout.
          */
         private const val VERSION = 1
         private const val EXTENSION = "wave"
