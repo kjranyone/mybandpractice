@@ -23,6 +23,9 @@ private val QUALITY_CANON = mapOf(
 
 private val MAJOR_SCALE = intArrayOf(0, 2, 4, 5, 7, 9, 11)
 private val MINOR_SCALE = intArrayOf(0, 2, 3, 5, 7, 8, 10)
+
+/** The name of a key: its root, and an `m` where it is minor. */
+private val KEY_NAME = Regex("^([A-G][#b]?)(m)?$")
 private val MAJOR_QUAL = arrayOf(
     arrayOf("maj", "maj7", "6"),
     arrayOf("min", "min7", "min6"),
@@ -140,7 +143,7 @@ fun analyzeChordHarmonics(chord: String, key: String): ChordAnalysis {
     if (chord.isBlank() || chord == "N.C." || chord == "--" || chord == "X" || key.isBlank()) {
         return blank(chord).also { it.roman = "N.C."; it.description = "Non-chord / Rest (コードなし)" }
     }
-    val km = Regex("^([A-G][#b]?)(m)?$").find(key) ?: return blank(chord)
+    val km = KEY_NAME.find(key) ?: return blank(chord)
     val keyRoot = H_FLAT[km.groupValues[1]] ?: km.groupValues[1]
     val isMinor = km.groupValues[2].isNotEmpty()
     val keyIdx = H_SEMITONES.indexOf(keyRoot)

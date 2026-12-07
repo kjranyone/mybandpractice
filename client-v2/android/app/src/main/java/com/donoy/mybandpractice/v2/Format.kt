@@ -100,13 +100,22 @@ fun sectionEnd(markers: List<Marker>, start: Double, duration: Double): Double =
 
 fun transposeChord(chord: String, semitones: Int): String {
     if (chord.isBlank() || chord == "N.C." || semitones == 0) return chord
-    return Regex("([A-G][b#]?)").replace(chord) { match ->
+    return NOTE_IN_CHORD.replace(chord) { match ->
         val raw = match.groupValues[1]
         val root = FLAT_TO_SHARP[raw] ?: raw
         val idx = SEMITONES.indexOf(root)
         if (idx < 0) raw else SEMITONES[(idx + semitones).mod(12)]
     }
 }
+
+// The patterns below are made once. Compiling one costs more than parsing a line with it,
+// and a chord is transposed for every bar of the sheet, a lyric file read for every song.
+private val NOTE_IN_CHORD = Regex("([A-G][b#]?)")
+private val FRONT_MATTER = Regex("^---\\r?\\n[\\s\\S]*?\\r?\\n---\\r?\\n?")
+private val LINE_END = Regex("\\r?\\n")
+private val HEADING = Regex("^#{1,3}\\s+")
+private val ONE_EMPHASIZED_LINE = Regex("^\\*[^*]+\\*$")
+private val SECTION = Regex("^\\[[^]]+]$")
 
 fun toLeadSheetNotation(chord: String): String {
     if (chord.isBlank() || chord == "N.C." || chord == "--" || chord == "X") return chord
@@ -144,7 +153,7 @@ sealed class LyricsBlock {
 }
 
 fun parseLyricsBlocks(markdown: String): List<LyricsBlock> {
-    val body = markdown.replace(Regex("^---\\r?\\n[\\s\\S]*?\\r?\\n---\\r?\\n?"), "").trim()
+    val body = markdown.trimStart('\uFEFF').replace(FRONT_MATTER, "").trim()
     val blocks = ArrayList<LyricsBlock>()
     val buf = ArrayList<String>()
     fun flush() {
@@ -153,23 +162,23 @@ fun parseLyricsBlocks(markdown: String): List<LyricsBlock> {
             buf.clear()
         }
     }
-    for (raw in body.split(Regex("\\r?\\n"))) {
+    for (raw in body.split(LINE_END)) {
         val line = raw.trim()
         if (line.isEmpty()) {
             flush()
             continue
         }
-        if (Regex("^#{1,3}\\s+").containsMatchIn(line)) {
+        if (HEADING.containsMatchIn(line)) {
             flush()
-            blocks += LyricsBlock.Heading(line.replace(Regex("^#{1,3}\\s+"), ""))
+            blocks += LyricsBlock.Heading(line.replace(HEADING, ""))
             continue
         }
-        if (Regex("^\\*[^*]+\\*$").matches(line)) {
+        if (ONE_EMPHASIZED_LINE.matches(line)) {
             flush()
             blocks += LyricsBlock.Artist(line.substring(1, line.length - 1))
             continue
         }
-        if (Regex("^\\[[^]]+]$").matches(line)) {
+        if (SECTION.matches(line)) {
             flush()
             blocks += LyricsBlock.Section(line)
             continue
