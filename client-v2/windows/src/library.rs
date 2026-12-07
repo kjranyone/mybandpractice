@@ -64,7 +64,7 @@ pub enum LyricsBlock {
 }
 
 impl SongEntry {
-    fn from_chunks(chunks: PathBuf) -> Self {
+    pub(crate) fn from_chunks(chunks: PathBuf) -> Self {
         let song = if chunks
             .parent()
             .and_then(Path::file_name)

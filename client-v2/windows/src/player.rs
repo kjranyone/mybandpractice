@@ -93,8 +93,13 @@ pub struct Player {
     pub seek_peaks: Arc<[f32]>,
     pub seek_preview: Option<f64>,
     pub seek_hover: Option<f64>,
-    waveform_cancel: Option<Arc<AtomicBool>>,
-    waveform_cache: VecDeque<(PathBuf, Arc<[f32]>)>,
+    /// The waveforms decoded so far, and those of earlier runs of the app.
+    waveforms: waveform::Store,
+    /// The waveform of the song in the deck, on its way: the song and the way to stop it.
+    waveform_cancel: Option<(PathBuf, Arc<AtomicBool>)>,
+    /// The waveform of the song after the one in the deck, decoded ahead: it is shown at once
+    /// when that song is stepped to.
+    waveform_preload: Option<(PathBuf, Arc<AtomicBool>)>,
     track_settings: HashMap<String, (f32, bool)>,
     solo_name: Option<String>,
     loading: Option<PathBuf>,
@@ -191,8 +196,9 @@ impl Player {
             seek_peaks: Arc::default(),
             seek_preview: None,
             seek_hover: None,
+            waveforms: waveform::Store::default(),
             waveform_cancel: None,
-            waveform_cache: VecDeque::new(),
+            waveform_preload: None,
             track_settings: HashMap::new(),
             solo_name: None,
             loading: None,
@@ -885,50 +891,116 @@ impl Player {
     }
 
     fn load_seek_waveform(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.waveform_cancel.take() {
+        // The waveform of the song before is of no use now.
+        if let Some((_, cancel)) = self.waveform_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         self.seek_peaks = Arc::default();
         let Some(song) = self.active.clone() else {
             return;
         };
-        if let Some(index) = self
-            .waveform_cache
-            .iter()
-            .position(|(path, _)| *path == song.chunks)
-        {
-            let entry = self.waveform_cache.remove(index).unwrap();
-            self.seek_peaks = entry.1.clone();
-            self.waveform_cache.push_back(entry);
+        if let Some(peaks) = self.waveforms.get(&song) {
+            self.seek_peaks = peaks;
             return;
         }
+        // Decoded ahead as the song after the one before: it goes on for the deck.
+        if self
+            .waveform_preload
+            .as_ref()
+            .is_some_and(|(path, _)| *path == song.chunks)
+        {
+            self.waveform_cancel = self.waveform_preload.take();
+            return;
+        }
+        self.start_waveform(&song, self.transport.duration, false, cx);
+    }
+
+    /// Decodes the waveform of `song` in the background. Whoever asked for it, the result is
+    /// kept, and it is shown if `song` is in the deck when it comes. A job takes the place of
+    /// the one before it in its slot, which stops.
+    fn start_waveform(
+        &mut self,
+        song: &SongEntry,
+        duration: f64,
+        for_next: bool,
+        cx: &mut Context<Self>,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.waveform_cancel = Some(cancel.clone());
-        let duration = self.transport.duration;
+        let slot = if for_next {
+            &mut self.waveform_preload
+        } else {
+            &mut self.waveform_cancel
+        };
+        if let Some((_, prior)) = slot.take() {
+            prior.store(true, Ordering::Relaxed);
+        }
+        *slot = Some((song.chunks.clone(), cancel.clone()));
         let load = cx.background_spawn({
-            let source = song.clone();
+            let song = song.clone();
             let cancel = cancel.clone();
-            async move { waveform::load(&source, duration, &cancel) }
+            async move { waveform::load(&song, duration, &cancel) }
         });
+        let chunks = song.chunks.clone();
         cx.spawn(async move |entity, cx| {
-            let peaks = load.await;
+            let loaded = load.await;
             let _ = entity.update(cx, |player, cx| {
-                if cancel.load(Ordering::Relaxed) {
+                let mine = |slot: &Option<(PathBuf, Arc<AtomicBool>)>| {
+                    slot.as_ref()
+                        .is_some_and(|(_, flag)| Arc::ptr_eq(flag, &cancel))
+                };
+                // A job that another took the place of was stopped: what it has is not kept.
+                let for_deck = mine(&player.waveform_cancel);
+                if !for_deck && !mine(&player.waveform_preload) {
                     return;
                 }
-                player.waveform_cancel = None;
-                if let Some(peaks) = peaks {
+                if for_deck {
+                    player.waveform_cancel = None;
+                } else {
+                    player.waveform_preload = None;
+                }
+                if let Some((key, peaks)) = loaded {
                     let peaks: Arc<[f32]> = peaks.into();
-                    player.seek_peaks = peaks.clone();
-                    player.waveform_cache.push_back((song.chunks, peaks));
-                    if player.waveform_cache.len() > 16 {
-                        player.waveform_cache.pop_front();
+                    player.waveforms.put(key, peaks.clone());
+                    let in_deck = player
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.chunks == chunks);
+                    if in_deck {
+                        player.seek_peaks = peaks;
+                        cx.notify();
                     }
-                    cx.notify();
+                }
+                // The waveform of the deck came first; now the one of the song after it.
+                if for_deck {
+                    player.preload_neighbor(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Decodes the waveform of the song that is stepped to next, so that its seek bar is
+    /// drawn at once. It waits for the waveform of the deck: the two would share the cores.
+    fn preload_waveform(&mut self, song: &SongEntry, cx: &mut Context<Self>) {
+        if self.waveform_cancel.is_some()
+            || self.waveforms.is_known(song)
+            || self
+                .waveform_preload
+                .as_ref()
+                .is_some_and(|(path, _)| path == &song.chunks)
+        {
+            return;
+        }
+        // The length of the song places the bars. The engine loaded ahead knows it.
+        let Some(duration) = self
+            .warm
+            .iter()
+            .find(|(path, _)| path == &song.chunks)
+            .map(|(_, ready)| ready.engine.duration())
+        else {
+            return;
+        };
+        self.start_waveform(song, duration, true, cx);
     }
 
     fn cache(&mut self, path: PathBuf, song: LoadedSong, cx: &mut Context<Self>) {
@@ -959,16 +1031,19 @@ impl Player {
         if self.preloading.is_some() || self.selection.is_some() {
             return;
         }
+        // A song entry of its own: the calls below change the player while it is held.
         if let Some(song) = self
             .neighboring_track(1)
             .or_else(|| self.neighboring_track(-1))
-            .map(|index| &self.songs[index])
+            .map(|index| self.songs[index].clone())
         {
             if self.loading.as_ref() != Some(&song.chunks)
                 && self.last_preloaded.as_ref() != Some(&song.chunks)
                 && !self.warm.iter().any(|(path, _)| path == &song.chunks)
             {
-                self.start_load(song.clone(), true, cx);
+                self.start_load(song, true, cx);
+            } else {
+                self.preload_waveform(&song, cx);
             }
         }
     }
