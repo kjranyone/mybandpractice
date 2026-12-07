@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -61,6 +62,9 @@ pub struct Player {
     pub credits_open: bool,
     pub setlists: Vec<Setlist>,
     pub playlist: Option<usize>,
+    /// The songs of the playlist, or of the whole library, as indexes into `songs`. Figured
+    /// out when either changes: the sidebar and the deck ask for it with every frame.
+    visible: Rc<[usize]>,
     pub playlist_open: bool,
     pub playlist_edit: bool,
     pub playlist_add: bool,
@@ -165,6 +169,7 @@ impl Player {
             credits_open: false,
             setlists: Vec::new(),
             playlist: None,
+            visible: Vec::new().into(),
             playlist_open: false,
             playlist_edit: false,
             playlist_add: false,
@@ -354,6 +359,7 @@ impl Player {
             Command::TogglePlaylists => self.playlist_open = !self.playlist_open,
             Command::Playlist(index) => {
                 self.playlist = index.filter(|index| *index < self.setlists.len());
+                self.refresh_visible();
                 self.playlist_edit = false;
                 self.playlist_add = false;
                 let visible = self.visible_songs();
@@ -487,6 +493,7 @@ impl Player {
                     Ok(Some(list)) => {
                         player.playlist = Some(player.setlists.len());
                         player.setlists.push(list);
+                        player.refresh_visible();
                         player.selection = None;
                         player.playlist_edit = true;
                         player.playlist_add = true;
@@ -532,6 +539,7 @@ impl Player {
         match list.save(false) {
             Ok(()) => {
                 self.setlists[index] = list;
+                self.refresh_visible();
                 self.error = None;
                 self.shuffle_queue();
                 self.preload_neighbor(cx);
@@ -630,6 +638,7 @@ impl Player {
                         player.playlist_add = false;
                         player.setlists = library.setlists;
                         player.setlists_dir = Some(library.setlists_dir);
+                        player.refresh_visible();
                         player.shuffled.clear();
                         if !player.songs.iter().any(|song| {
                             player
@@ -659,22 +668,20 @@ impl Player {
             .map_or(self.transport.playing, |next| next.playing)
     }
 
-    pub fn visible_songs(&self) -> Vec<usize> {
-        let Some(playlist) = self.playlist.map(|index| &self.setlists[index]) else {
-            return (0..self.songs.len()).collect();
-        };
-        let mut seen = std::collections::HashSet::new();
-        playlist
-            .songs
-            .iter()
-            .filter(|slug| seen.insert(*slug))
-            .filter_map(|slug| self.songs.iter().position(|song| &song.slug == slug))
-            .collect()
+    /// The songs of the playlist, or of the whole library, as indexes into `songs`.
+    pub fn visible_songs(&self) -> Rc<[usize]> {
+        self.visible.clone()
+    }
+
+    /// Figures the visible songs out again: the library, the playlists or the playlist
+    /// chosen has changed.
+    fn refresh_visible(&mut self) {
+        self.visible = visible_of(&self.songs, &self.setlists, self.playlist);
     }
 
     fn shuffle_queue(&mut self) {
         self.shuffled = if self.shuffle && self.playlist.is_some() {
-            self.visible_songs()
+            self.visible.to_vec()
         } else {
             Vec::new()
         };
@@ -694,12 +701,10 @@ impl Player {
     }
 
     pub fn neighboring_track(&self, step: i32) -> Option<usize> {
-        let visible;
-        let queue = if self.shuffle && self.playlist.is_some() {
+        let queue: &[usize] = if self.shuffle && self.playlist.is_some() {
             &self.shuffled
         } else {
-            visible = self.visible_songs();
-            &visible
+            &self.visible
         };
         let current = self
             .selection
@@ -1160,6 +1165,24 @@ fn apply_mix(engine: &mut Engine, tracks: &[Track], solo: Option<usize>) {
     }
 }
 
+/// The songs of the playlist, in its order and a slug once, or of the whole library. A slug
+/// is the first song of it, wherever it is in the library.
+fn visible_of(songs: &[SongEntry], setlists: &[Setlist], playlist: Option<usize>) -> Rc<[usize]> {
+    let Some(list) = playlist.map(|index| &setlists[index]) else {
+        return (0..songs.len()).collect();
+    };
+    let mut first_of: HashMap<&str, usize> = HashMap::with_capacity(songs.len());
+    for (index, song) in songs.iter().enumerate() {
+        first_of.entry(song.slug.as_str()).or_insert(index);
+    }
+    let mut seen = HashSet::new();
+    list.songs
+        .iter()
+        .filter(|slug| seen.insert(slug.as_str()))
+        .filter_map(|slug| first_of.get(slug.as_str()).copied())
+        .collect()
+}
+
 fn create_playlist(directory: &std::path::Path, mut path: PathBuf) -> anyhow::Result<Setlist> {
     let parent = path
         .parent()
@@ -1189,4 +1212,40 @@ fn create_playlist(directory: &std::path::Path, mut path: PathBuf) -> anyhow::Re
     };
     list.save(true)?;
     Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_visible_songs_are_the_playlist_in_its_order_with_a_slug_once() {
+        let root = tempfile::tempdir().unwrap();
+        // Two songs of a slug, in two folders.
+        let songs: Vec<SongEntry> = ["lib/a", "lib/b", "lib/c", "other/a"]
+            .map(|dir| {
+                let dir = root.path().join(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                SongEntry::from_chunks(dir)
+            })
+            .into();
+        let list = Setlist {
+            path: root.path().join("practice.json"),
+            name: "Practice".into(),
+            songs: vec![
+                "c".into(),
+                "a".into(),
+                "zz".into(),
+                "c".into(),
+                "b".into(),
+            ],
+        };
+        // In the order of the playlist, a slug once, the first song of a slug, and a slug
+        // the library does not have left out.
+        assert_eq!(
+            visible_of(&songs, std::slice::from_ref(&list), Some(0)).to_vec(),
+            [2, 0, 1]
+        );
+        assert_eq!(visible_of(&songs, &[list], None).to_vec(), [0, 1, 2, 3]);
+    }
 }

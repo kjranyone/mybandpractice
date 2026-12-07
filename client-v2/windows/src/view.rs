@@ -425,11 +425,12 @@ impl Player {
         let count = visible.len();
         let current_playlist = self.playlist.map(|index| &self.setlists[index]);
         let title = current_playlist.map_or("All songs", |entry| entry.name.as_str());
-        let rows = if self.playlist_add {
-            let included: std::collections::HashSet<_> = visible.into_iter().collect();
+        let rows: std::rc::Rc<[usize]> = if self.playlist_add {
+            let included: std::collections::HashSet<_> = visible.iter().copied().collect();
             (0..self.songs.len())
                 .filter(|index| !included.contains(index))
-                .collect()
+                .collect::<Vec<_>>()
+                .into()
         } else {
             visible
         };
