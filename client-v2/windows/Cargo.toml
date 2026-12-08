@@ -5,6 +5,10 @@ edition.workspace = true
 publish.workspace = true
 description = "Native Windows practice player for My Band Practice"
 
+[features]
+# Steinberg ASIO SDK must be in CPAL_ASIO_DIR. Left off so a normal build still links.
+asio = ["cpal/asio"]
+
 [build-dependencies]
 embed-resource = "3"
 

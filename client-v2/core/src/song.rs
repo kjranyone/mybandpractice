@@ -244,18 +244,26 @@ impl Song {
 
     /// Makes room once chunk `idx` is decoded. It is the playhead's chunk or the next one,
     /// so the window ends one chunk short of it.
-    fn make_room(&self, idx: u32) {
+    pub fn make_room(&self, idx: u32) {
         let keep = self.keep_behind.load(Ordering::Relaxed);
         self.drop_before(idx.saturating_sub(keep.saturating_add(1)));
     }
 
     pub fn decode_chunk(&self, idx: u32) -> Result<(), CoreError> {
+        if self.decode_chunk_untrimmed(idx, true)? {
+            self.make_room(idx);
+        }
+        Ok(())
+    }
+
+    /// Returns whether audio was newly decoded. A speculative preview leaves failure state alone.
+    pub fn decode_chunk_untrimmed(&self, idx: u32, report_failure: bool) -> Result<bool, CoreError> {
         if idx >= self.chunk_count || self.ready(idx) {
-            return Ok(());
+            return Ok(false);
         }
         let _guard = self.decode_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.ready(idx) {
-            return Ok(());
+            return Ok(false);
         }
         let is_last = idx + 1 == self.chunk_count;
         // One thread per stem: the files do not depend on each other, so four decoders finish
@@ -285,15 +293,16 @@ impl Song {
         });
         // The first stem that failed names the error, as when they were decoded in turn.
         if let Some(error) = decoded.into_iter().find_map(Result::err) {
-            self.failed.store(idx, Ordering::Relaxed);
+            if report_failure {
+                self.failed.store(idx, Ordering::Relaxed);
+            }
             return Err(error);
         }
         self.retry(idx);
-        self.make_room(idx);
         if is_last {
             self.recompute_duration();
         }
-        Ok(())
+        Ok(true)
     }
 
     fn cell(&self, stem: usize, idx: u32) -> &Mutex<Option<Arc<ChunkPcm>>> {

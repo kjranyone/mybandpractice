@@ -69,6 +69,8 @@ cargo build --release --locked --manifest-path client-v2/Cargo.toml -p mbp-windo
 
 スペースで再生・一時停止、`←` `→` で ±5 秒、`Ctrl+O` でライブラリを選択、`Esc` でオーバーレイを閉じます。
 
+サイドバー下部から音声の出力先を選べます。ASIO を使う場合は、`CPAL_ASIO_DIR` に Steinberg ASIO SDK のパスを設定し、上のビルドコマンドに `--features asio` を追加します。
+
 <p>
 <img src="docs/windows-chords.webp" alt="Windows クライアント: ミュート、ピッチ +2、移調されたコード表" width="64%">
 <img src="docs/windows-playlists.webp" alt="Windows クライアント: プレイリスト" width="32.5%">

@@ -71,6 +71,11 @@ impl Render for Player {
                     }
                     return;
                 }
+                if player.output_menu && stroke.key == "escape" {
+                    player.output_menu = false;
+                    cx.notify();
+                    return;
+                }
                 let command = match stroke.key.as_str() {
                     "o" if stroke.modifiers.control => Command::OpenFolder,
                     "space" if !stroke.modifiers.modified() && !event.is_held => {
@@ -294,6 +299,63 @@ impl Player {
                 .min_h_0()
                 .px_2(),
             )
+            .child(self.output_picker(cx))
+    }
+
+    fn output_picker(&self, cx: &Context<Self>) -> Div {
+        column()
+            .flex_none()
+            .px_2()
+            .pt_2()
+            .pb_3()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                button(
+                    "output-device",
+                    self.output_label(),
+                    Command::ToggleOutput,
+                    true,
+                    self.output_menu,
+                    cx,
+                )
+                .w_full()
+                .min_w_0()
+                .justify_start()
+                .pl_3()
+                .overflow_hidden(),
+            )
+            .when(self.output_menu, |menu| {
+                menu.child(
+                    div()
+                        .id("output-list")
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .child(output_choice_row(
+                            None,
+                            "System default",
+                            "Default host",
+                            self.output_choice.is_none(),
+                            cx,
+                        ))
+                        .when(self.outputs_loading, |list| {
+                            list.child(label("Looking for devices…").px_3().py_1())
+                        })
+                        .children(self.outputs.iter().enumerate().map(|(index, endpoint)| {
+                            output_choice_row(
+                                Some(index),
+                                endpoint.name.clone(),
+                                &endpoint.host,
+                                self.output_choice.as_ref() == Some(endpoint),
+                                cx,
+                            )
+                        }))
+                        .when(!cfg!(feature = "asio"), |list| {
+                            list.child(label("ASIO is off in this build.").px_3().py_1())
+                        }),
+                )
+            })
     }
 
     fn library_song(&self, index: usize, cx: &Context<Self>) -> Stateful<Div> {
@@ -764,7 +826,9 @@ impl Player {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |player, event: &gpui::MouseDownEvent, _, cx| {
-                            player.seek_preview = Some(slider_value(down.get(), event.position.x));
+                            let ratio = slider_value(down.get(), event.position.x);
+                            player.seek_preview = Some(ratio);
+                            player.prime_seek(ratio);
                             cx.notify();
                         }),
                     )
@@ -783,6 +847,9 @@ impl Player {
                             // something on screen would change.
                             if *mark != Some(ratio) {
                                 *mark = Some(ratio);
+                                if dragging {
+                                    player.prime_seek(ratio);
+                                }
                                 cx.notify();
                             }
                         },
@@ -877,7 +944,7 @@ impl Player {
             "Loading stems…"
         } else if transport.buffering {
             "Buffering…"
-        } else if self.output_error.is_some() {
+        } else if self.output_error.is_some() && !self.has_output() {
             "Audio unavailable"
         } else if transport.playing {
             "Playing"
@@ -1025,7 +1092,7 @@ impl Player {
                                             "Play"
                                         },
                                         Command::TogglePlayback,
-                                        ready && self.output_error.is_none(),
+                                        ready && self.has_output(),
                                         true,
                                         cx,
                                     )
@@ -1830,6 +1897,34 @@ fn stem_color(name: &str) -> u32 {
         "other" => 0x8bb9ff,
         _ => ACCENT,
     }
+}
+
+fn output_choice_row(
+    index: Option<usize>,
+    name: impl Into<SharedString>,
+    host: &str,
+    selected: bool,
+    cx: &Context<Player>,
+) -> Stateful<Div> {
+    row()
+        .id(("output-choice", index.unwrap_or(usize::MAX)))
+        .items_center()
+        .min_h(px(36.))
+        .px_2()
+        .rounded_md()
+        .min_w_0()
+        .when(selected, |row| row.bg(rgb(CONTROL)))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(if selected { CONTROL } else { HOVER })))
+        .on_click(cx.listener(move |player, _, _, cx| {
+            player.dispatch(Command::SelectOutput(index), cx);
+        }))
+        .child(
+            column()
+                .min_w_0()
+                .child(div().text_xs().truncate().child(name.into()))
+                .child(label(host.to_owned()).truncate()),
+        )
 }
 
 fn button(

@@ -12,7 +12,7 @@ use gpui::{
 use mbp_core::{Engine, MAX_GAIN};
 use rand::seq::SliceRandom;
 
-use crate::audio::{Output, Playback, Waveform, WAVE_BARS};
+use crate::audio::{self, Endpoint, Output, Playback, Waveform, WAVE_BARS};
 use crate::chords::{ChordChart, ChordFollow, CHORD_ROW};
 use crate::library::{self, LoadedSong, LyricsBlock, Setlist, SongEntry};
 use crate::sync;
@@ -88,6 +88,10 @@ pub struct Player {
     pub busy: Option<&'static str>,
     pub error: Option<String>,
     pub output_error: Option<String>,
+    pub output_choice: Option<Endpoint>,
+    pub output_menu: bool,
+    pub outputs: Vec<Endpoint>,
+    pub outputs_loading: bool,
     pub wave_bars: [u8; WAVE_BARS],
     pub meters: [f32; 2],
     pub limiter_gain: f32,
@@ -155,6 +159,9 @@ pub enum Command {
     ToggleSongSheet,
     SeekTo(f64),
     Reconnect,
+    ToggleOutput,
+    /// `None` is the system default. `Some` indexes `outputs`.
+    SelectOutput(Option<usize>),
 }
 
 impl Player {
@@ -192,6 +199,10 @@ impl Player {
             busy: None,
             error: None,
             output_error: None,
+            output_choice: audio::load_output_choice(),
+            output_menu: false,
+            outputs: Vec::new(),
+            outputs_loading: false,
             wave_bars: [0; WAVE_BARS],
             meters: [0.0; 2],
             limiter_gain: 1.0,
@@ -259,13 +270,35 @@ impl Player {
 
     fn connect(&mut self) {
         self.output = None;
-        self.output_error = match Output::open(self.playback.clone()) {
+        match Output::open(self.output_choice.as_ref(), self.playback.clone()) {
             Ok(output) => {
                 self.output = Some(output);
-                None
+                self.output_error = None;
             }
-            Err(error) => Some(error),
-        };
+            Err(error) if self.output_choice.is_some() => {
+                self.output_choice = None;
+                audio::save_output_choice(None);
+                match Output::open(None, self.playback.clone()) {
+                    Ok(output) => {
+                        self.output = Some(output);
+                        self.output_error = Some(format!("{error} Using the system default."));
+                    }
+                    Err(fallback) => self.output_error = Some(fallback),
+                }
+            }
+            Err(error) => self.output_error = Some(error),
+        }
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
+    }
+
+    pub fn output_label(&self) -> String {
+        self.output
+            .as_ref()
+            .map(|output| output.label.clone())
+            .unwrap_or_else(|| "No output device".to_string())
     }
 
     fn refresh(&mut self) -> bool {
@@ -434,6 +467,8 @@ impl Player {
                     self.place_chord_row();
                 }
             }
+            Command::ToggleOutput => self.toggle_output(cx),
+            Command::SelectOutput(index) => self.select_output(index),
             Command::ToggleSongSheet => {
                 self.song_sheet_open = !self.song_sheet_open;
                 if self.song_sheet_open && self.chords.is_some() {
@@ -444,9 +479,9 @@ impl Player {
             _ if self.busy.is_some() => return,
             Command::Reconnect => self.connect(),
             _ if self.active.is_none() => return,
-            Command::Seek(fraction) => self.seek(self.transport.duration * fraction, cx),
-            Command::SeekTo(seconds) => self.seek(seconds, cx),
-            Command::Skip(seconds) => self.seek(self.transport.position + seconds, cx),
+            Command::Seek(fraction) => self.seek(self.transport.duration * fraction),
+            Command::SeekTo(seconds) => self.seek(seconds),
+            Command::Skip(seconds) => self.seek(self.transport.position + seconds),
             _ => self.adjust(command),
         }
         cx.notify();
@@ -1053,27 +1088,51 @@ impl Player {
         }
     }
 
-    fn seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
-        self.busy = Some("Seeking…");
+    fn seek(&mut self, seconds: f64) {
         self.error = None;
-        let playback = self.playback.clone();
-        let seek = cx.background_spawn(async move {
-            let mut state = playback.lock().unwrap();
-            state.revision += 1;
-            state.waveform = Waveform::default();
-            let _ = state.engine.seek(seconds);
-            Transport::read(&state.engine)
-        });
+        let mut state = self.playback.lock().unwrap_or_else(|err| err.into_inner());
+        state.revision += 1;
+        state.waveform = Waveform::default();
+        let _ = state.engine.seek_async(seconds);
+        self.transport = Transport::read(&state.engine);
+    }
+
+    /// Warm the chunk under the waveform cursor. The playhead stays put until mouse-up.
+    pub fn prime_seek(&mut self, ratio: f64) {
+        let Ok(mut state) = self.playback.try_lock() else {
+            return;
+        };
+        let duration = state.engine.duration();
+        state.engine.prime(ratio.clamp(0.0, 1.0) * duration);
+    }
+
+    fn toggle_output(&mut self, cx: &mut Context<Self>) {
+        self.output_menu = !self.output_menu;
+        if !self.output_menu || self.outputs_loading {
+            return;
+        }
+        self.outputs_loading = true;
+        let listed = cx.background_spawn(async move { audio::list_outputs() });
         cx.spawn(async move |entity, cx| {
-            let transport = seek.await;
+            let outputs = listed.await;
             let _ = entity.update(cx, |player, cx| {
-                player.busy = None;
-                player.transport = transport;
-                player.advance_selection(cx);
+                player.outputs = outputs;
+                player.outputs_loading = false;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn select_output(&mut self, index: Option<usize>) {
+        self.output_menu = false;
+        let choice = index.and_then(|index| self.outputs.get(index).cloned());
+        if choice == self.output_choice {
+            return;
+        }
+        self.output_choice = choice;
+        audio::save_output_choice(self.output_choice.as_ref());
+        self.connect();
     }
 
     fn adjust(&mut self, command: Command) {

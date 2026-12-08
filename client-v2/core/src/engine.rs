@@ -41,6 +41,9 @@ struct Transport {
     playing: bool,
     repeat_one: bool,
     buffering: bool,
+    seek_target: Option<u32>,
+    prime_target: Option<u32>,
+    seek_revision: u64,
     ended: bool,
     gains: HashMap<String, StemGain>,
     master: StemGain,
@@ -63,6 +66,9 @@ impl Transport {
             playing: false,
             repeat_one: false,
             buffering: false,
+            seek_target: None,
+            prime_target: None,
+            seek_revision: 0,
             ended: false,
             gains,
             master: StemGain::default(),
@@ -137,6 +143,7 @@ impl Engine {
     }
 
     fn install(&mut self, song: Arc<Song>) -> Result<(), CoreError> {
+        let mut current = self.shared.song.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut transport = self.transport();
             *transport = Transport::new();
@@ -145,7 +152,7 @@ impl Engine {
             }
         }
         song.set_keep_behind(self.shared.rewind_window.load(Ordering::Relaxed));
-        *self.shared.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(song);
+        *current = Some(song);
         self.prefetch_thread.unpark();
         Ok(())
     }
@@ -194,26 +201,8 @@ impl Engine {
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), CoreError> {
         let song = self.song().ok_or(CoreError::NotLoaded)?;
-        let dur = song.duration_frames();
-        let rate = song.sample_rate as f64;
-        let frame = if dur == 0 {
-            0
-        } else {
-            ((seconds.max(0.0) * rate).round() as u64).min(dur - 1)
-        };
-        {
-            let mut transport = self.transport();
-            transport.position = frame;
-            transport.pos_frac = 0.0;
-            transport.ended = false;
-            transport.buffering = true;
-            transport.snap_gains();
-            transport.last_error = None;
-            transport.shifter.reset();
-            transport.drum_delay.reset();
-        }
-        let idx = frame / song.chunk_frames as u64;
-        let result = song.decode_chunk(idx as u32);
+        let idx = begin_seek(&song, &mut self.transport(), seconds);
+        let result = song.decode_chunk(idx);
         let mut transport = self.transport();
         transport.buffering = false;
         if let Err(ref err) = result {
@@ -221,6 +210,36 @@ impl Engine {
             transport.playing = false;
         }
         result
+    }
+
+    /// Move the playhead immediately and decode any missing audio on the prefetch thread.
+    /// Buffering and decode failures are reported through the transport state.
+    pub fn seek_async(&mut self, seconds: f64) -> Result<(), CoreError> {
+        let song = self.song().ok_or(CoreError::NotLoaded)?;
+        let mut transport = self.transport();
+        let idx = begin_seek(&song, &mut transport, seconds);
+        if !song.ready(idx) {
+            song.retry(idx);
+            transport.seek_target = Some(idx);
+            self.prefetch_thread.unpark();
+        } else {
+            transport.buffering = false;
+        }
+        Ok(())
+    }
+
+    /// Warm the chunk under a seek preview without moving the playhead.
+    pub fn prime(&mut self, seconds: f64) {
+        let Some(song) = self.song() else {
+            return;
+        };
+        let idx = (seek_frame(&song, seconds) / song.chunk_frames as u64) as u32;
+        let mut transport = self.transport();
+        transport.prime_target = None;
+        if !song.ready(idx) && !song.failed(idx) {
+            transport.prime_target = Some(idx);
+            self.prefetch_thread.unpark();
+        }
     }
 
     pub fn set_stem_gain(&mut self, stem: &str, gain: f32) -> bool {
@@ -346,7 +365,7 @@ impl Engine {
             None => return,
         };
         let mut transport = self.transport();
-        if !transport.playing {
+        if !transport.playing || transport.seek_target.is_some() {
             return;
         }
         if transport.pitch != 0 || (transport.rate - 1.0).abs() > 1e-4 {
@@ -486,6 +505,28 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn seek_frame(song: &Song, seconds: f64) -> u64 {
+    ((seconds.max(0.0) * song.sample_rate as f64).round() as u64)
+        .min(song.duration_frames().saturating_sub(1))
+}
+
+fn begin_seek(song: &Song, transport: &mut Transport, seconds: f64) -> u32 {
+    let frame = seek_frame(song, seconds);
+    song.wanted.store(u32::MAX, Ordering::Relaxed);
+    transport.position = frame;
+    transport.pos_frac = 0.0;
+    transport.ended = false;
+    transport.buffering = true;
+    transport.seek_target = None;
+    transport.prime_target = None;
+    transport.seek_revision += 1;
+    transport.snap_gains();
+    transport.last_error = None;
+    transport.shifter.reset();
+    transport.drum_delay.reset();
+    (frame / song.chunk_frames as u64) as u32
 }
 
 /// Varispeed read plus the granular shifter.
@@ -672,30 +713,53 @@ fn advance(gain: &mut StemGain, ramp_samples: f32) -> f32 {
 
 fn prefetch_loop(shared: Arc<Shared>) {
     while !shared.shutdown.load(Ordering::Acquire) {
-        let song = shared
-            .song
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(song) = song {
-            let idx = song.wanted.load(Ordering::Relaxed);
-            // A chunk that failed is not tried again until `Song::retry` lets it: retrying on
-            // every pass would keep the thread and a core busy for good.
-            if idx != u32::MAX && !song.ready(idx) && !song.failed(idx) {
-                if let Err(err) = song.decode_chunk(idx) {
-                    shared
-                        .transport
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_error = Some(err.to_string());
-                }
+        let request = {
+            let current = shared.song.lock().unwrap_or_else(|e| e.into_inner());
+            current.as_ref().and_then(|song| {
+                let mut transport = shared.transport.lock().unwrap_or_else(|e| e.into_inner());
+                let next = transport.seek_target.map(|idx| (idx, false)).or_else(|| {
+                    let idx = song.wanted.swap(u32::MAX, Ordering::Relaxed);
+                    if idx != u32::MAX && !song.ready(idx) && !song.failed(idx) {
+                        Some((idx, false))
+                    } else {
+                        transport.prime_target.take().map(|idx| (idx, true))
+                    }
+                });
+                next.map(|(idx, preview)| (Arc::clone(song), idx, preview, transport.seek_revision))
+            })
+        };
+        let Some((song, idx, preview, revision)) = request else {
+            thread::park();
+            continue;
+        };
+        let result = song.decode_chunk_untrimmed(idx, !preview);
+        let current = shared.song.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &song)) {
+            continue;
+        }
+        let mut transport = shared.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let completes_seek = transport.seek_target == Some(idx);
+        if matches!(result, Ok(true))
+            && (completes_seek || (!preview && transport.seek_revision == revision))
+        {
+            song.make_room(idx);
+        }
+        if completes_seek {
+            if preview && result.is_err() {
+                // Retry as a committed seek so the decode error is reported for playback.
                 continue;
             }
+            transport.seek_target = None;
+            transport.buffering = false;
+            if let Err(error) = result {
+                transport.last_error = Some(error.to_string());
+                transport.playing = false;
+            }
+        } else if !preview && transport.seek_revision == revision {
+            if let Err(error) = result {
+                transport.last_error = Some(error.to_string());
+            }
         }
-        // No timer: `render` and the loaders unpark the thread when they ask for a chunk.
-        // Looking every 40 ms for work that was not there cost more than everything else in
-        // the app while a song stood paused.
-        thread::park();
     }
 }
 
@@ -826,6 +890,40 @@ mod tests {
         let mut out = [0.0f32; 2];
         engine.render(&mut out);
         assert!((out[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn asynchronous_seek_reports_a_decode_failure_while_paused() {
+        let mut engine = Engine::new();
+        engine
+            .load_synthetic(
+                48_000,
+                1_000,
+                vec![
+                    ("vocals".into(), tone(3_000, 0.5)),
+                    ("drums".into(), tone(1_000, 0.5)),
+                ],
+            )
+            .unwrap();
+        let target = 1_500.0 / 48_000.0;
+        engine.seek_async(target).unwrap();
+        assert_eq!(engine.position(), target);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.is_buffering() {
+            assert!(Instant::now() < deadline, "seek stayed buffering");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(engine.last_error().unwrap().contains("missing"));
+        assert!(!engine.is_playing());
+
+        engine.seek_async(0.0).unwrap();
+        assert_eq!(engine.position(), 0.0);
+        assert!(!engine.is_buffering());
+        assert!(engine.last_error().is_none());
+        engine.play();
+        let mut out = [0.0; 2];
+        engine.render(&mut out);
+        assert_eq!(out, [1.0, 1.0]);
     }
 
     #[test]

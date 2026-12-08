@@ -1,9 +1,18 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig};
 use mbp_core::Engine;
+use serde::{Deserialize, Serialize};
+
+/// One output the user can pick. `None` in the player means the system default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub host: String,
+    pub name: String,
+}
 
 pub struct Playback {
     pub engine: Engine,
@@ -57,28 +66,182 @@ impl Waveform {
 pub struct Output {
     _stream: Stream,
     pub error: Arc<Mutex<Option<String>>>,
+    pub label: String,
 }
 
 impl Output {
-    pub fn open(playback: Arc<Mutex<Playback>>) -> Result<Self, String> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or("No default audio output device.")?;
-        let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let config = supported.config();
+    pub fn open(
+        choice: Option<&Endpoint>,
+        playback: Arc<Mutex<Playback>>,
+    ) -> Result<Self, String> {
+        let (device, label) = resolve_device(choice)?;
+        let (format, config) = preferred_output(&device)?;
         let error = Arc::new(Mutex::new(None));
-        let stream = match supported.sample_format() {
+        let stream = match format {
             SampleFormat::F32 => build_stream::<f32>(&device, &config, playback, error.clone()),
             SampleFormat::I16 => build_stream::<i16>(&device, &config, playback, error.clone()),
             SampleFormat::U16 => build_stream::<u16>(&device, &config, playback, error.clone()),
-            format => return Err(format!("Unsupported output format: {format:?}")),
+            other => return Err(format!("Unsupported output format: {other:?}")),
         }
-        .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
+        .map_err(|err| err.to_string())?;
+        stream.play().map_err(|err| err.to_string())?;
         Ok(Self {
             _stream: stream,
             error,
+            label,
         })
+    }
+}
+
+/// Hosts and devices. ASIO driver loads are slow, so call this off the UI thread.
+pub fn list_outputs() -> Vec<Endpoint> {
+    let mut found = Vec::new();
+    for host_id in cpal::available_hosts() {
+        let Ok(host) = cpal::host_from_id(host_id) else {
+            continue;
+        };
+        let Ok(devices) = host.output_devices() else {
+            continue;
+        };
+        for device in devices {
+            let Ok(name) = device.name() else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let endpoint = Endpoint {
+                host: host_id.name().to_string(),
+                name,
+            };
+            if !found.contains(&endpoint) {
+                found.push(endpoint);
+            }
+        }
+    }
+    found.sort_by(|left, right| {
+        left.host
+            .cmp(&right.host)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    found
+}
+
+pub fn load_output_choice() -> Option<Endpoint> {
+    let path = settings_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_output_choice(choice: Option<&Endpoint>) {
+    let Some(path) = settings_path() else {
+        return;
+    };
+    match choice {
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+        Some(choice) => {
+            if let Some(parent) = path.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    return;
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(choice) {
+                let _ = std::fs::write(path, bytes);
+            }
+        }
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|root| {
+        PathBuf::from(root)
+            .join("mybandpractice")
+            .join("output-device.json")
+    })
+}
+
+fn resolve_device(choice: Option<&Endpoint>) -> Result<(cpal::Device, String), String> {
+    if let Some(choice) = choice {
+        let host_id = cpal::available_hosts()
+            .into_iter()
+            .find(|id| id.name().eq_ignore_ascii_case(&choice.host))
+            .ok_or_else(|| format!("{} host is not available.", choice.host))?;
+        let host = cpal::host_from_id(host_id).map_err(|err| err.to_string())?;
+        let device = host
+            .output_devices()
+            .map_err(|err| err.to_string())?
+            .find(|device| device.name().ok().as_deref() == Some(choice.name.as_str()))
+            .ok_or_else(|| format!("Output \"{}\" is not connected.", choice.name))?;
+        return Ok((device, device_label(&choice.name, &choice.host)));
+    }
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| "No default audio output device.".to_string())?;
+    let name = device
+        .name()
+        .unwrap_or_else(|_| "System default".to_string());
+    Ok((device, name))
+}
+
+fn device_label(name: &str, host: &str) -> String {
+    if host.eq_ignore_ascii_case("wasapi") {
+        name.to_string()
+    } else {
+        format!("{name} ({host})")
+    }
+}
+
+/// Prefer 48 kHz stereo f32 inside a device's reported ranges.
+fn preferred_output(device: &cpal::Device) -> Result<(SampleFormat, StreamConfig), String> {
+    if let Ok(ranges) = device.supported_output_configs() {
+        let preferred = ranges
+            .filter(|range| {
+                matches!(
+                    range.sample_format(),
+                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+                )
+            })
+            .min_by_key(output_rank);
+        if let Some(range) = preferred {
+            let rate = nearest_rate(range.min_sample_rate().0, range.max_sample_rate().0, 48_000);
+            let format = range.sample_format();
+            return Ok((format, range.with_sample_rate(SampleRate(rate)).config()));
+        }
+    }
+    let supported = device.default_output_config().map_err(|err| err.to_string())?;
+    Ok((supported.sample_format(), supported.config()))
+}
+
+fn output_rank(range: &cpal::SupportedStreamConfigRange) -> (u8, u8, u32, u16) {
+    let format = match range.sample_format() {
+        SampleFormat::F32 => 0,
+        SampleFormat::I16 => 1,
+        SampleFormat::U16 => 2,
+        _ => 3,
+    };
+    let mono = u8::from(range.channels() < 2);
+    let distance = rate_distance(
+        range.min_sample_rate().0,
+        range.max_sample_rate().0,
+        48_000,
+    );
+    let extra = range.channels().saturating_sub(2);
+    (format, mono, distance, extra)
+}
+
+fn nearest_rate(min: u32, max: u32, target: u32) -> u32 {
+    target.clamp(min, max)
+}
+
+fn rate_distance(min: u32, max: u32, target: u32) -> u32 {
+    if (min..=max).contains(&target) {
+        0
+    } else if max < target {
+        target - max
+    } else {
+        min - target
     }
 }
 
@@ -321,6 +484,15 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_output_rate_stays_inside_the_device_range() {
+        assert_eq!(nearest_rate(44_100, 96_000, 48_000), 48_000);
+        assert_eq!(nearest_rate(44_100, 44_100, 48_000), 44_100);
+        assert_eq!(nearest_rate(96_000, 192_000, 48_000), 96_000);
+        assert_eq!(rate_distance(44_100, 48_000, 48_000), 0);
+        assert_eq!(rate_distance(44_100, 44_100, 48_000), 3_900);
+    }
 
     #[test]
     fn limiter_preserves_quiet_audio_and_limits_both_channels_together() {
