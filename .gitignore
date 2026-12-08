@@ -23,6 +23,9 @@ dist/
 build/
 .venv/
 
+# Local artifacts from the retired web client
+/web/
+
 # Stem separation models & external tools (large binaries)
 tools/
 models/
